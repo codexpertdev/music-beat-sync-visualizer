@@ -64,7 +64,7 @@ Most of the studio—audio decoding, real-time FFT beat analysis, `.viz` templat
 
 ```bash
 # 1. Open the project directory
-cd /Users/jaypaldhoriya/Downloads/music-beat-sync-visualizer
+cd "/Users/jaypaldhoriya/Workspace/JD_Workspace/Sunrise Graphics/music-beat-sync-visualizer"
 
 # 2. Install dependencies
 npm install
@@ -418,7 +418,7 @@ Open `https://visualizer.example.com` in Chrome/Edge (desktop and mobile viewpor
 
 Whenever you edit the React code on your computer and want to publish updates without Git:
 
-1. **Modify code locally** inside `/Users/jaypaldhoriya/Downloads/music-beat-sync-visualizer`.
+1. **Modify code locally** inside `/Users/jaypaldhoriya/Workspace/JD_Workspace/Sunrise Graphics/music-beat-sync-visualizer`.
 2. **Test and build locally:**
    ```bash
    npm test
