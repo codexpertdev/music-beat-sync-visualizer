@@ -1,0 +1,46 @@
+# Musico Studio (BeatSync) - Apache / Hostinger SPA Configuration
+Options -Indexes
+
+<IfModule mod_mime.c>
+  AddType application/zip .viz
+  AddType video/mp4 .mp4
+  AddType video/webm .webm
+</IfModule>
+
+<IfModule mod_headers.c>
+  Header always set X-Content-Type-Options "nosniff"
+  Header always set Referrer-Policy "strict-origin-when-cross-origin"
+
+  # Ensure index.html is always fetched fresh after manual updates
+  <FilesMatch "^index\.html$">
+    Header set Cache-Control "no-cache, no-store, must-revalidate"
+    Header set Pragma "no-cache"
+    Header set Expires "0"
+  </FilesMatch>
+
+  # Long-term immutable cache for hashed Vite JS/CSS bundles
+  <FilesMatch "\.(js|css|woff2|svg|png|jpg|jpeg|webp)$">
+    Header set Cache-Control "public, max-age=604800"
+  </FilesMatch>
+</IfModule>
+
+<IfModule mod_deflate.c>
+  AddOutputFilterByType DEFLATE text/html text/css application/javascript application/json image/svg+xml application/zip
+</IfModule>
+
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteBase /
+
+  # Do not rewrite missing /api/* endpoints to index.html on static hosting
+  RewriteCond %{REQUEST_URI} ^/api/ [NC]
+  RewriteRule ^ - [R=404,L]
+
+  # Serve existing static files, bundles, and bundled .viz templates directly
+  RewriteCond %{REQUEST_FILENAME} -f [OR]
+  RewriteCond %{REQUEST_FILENAME} -d
+  RewriteRule ^ - [L]
+
+  # Fallback client-side application routes to index.html
+  RewriteRule ^ index.html [L]
+</IfModule>

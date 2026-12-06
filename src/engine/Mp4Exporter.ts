@@ -5,6 +5,7 @@ import type { AudioProviderConfig, LayerNode } from '../types/viz';
 import type { AudioEngine } from './AudioEngine';
 import { BeatAnalyzer } from './BeatAnalyzer';
 import { Compositor, type RenderContextOptions } from './Compositor';
+import { buildApiUrl, isJsonResponse } from '../utils/api';
 
 export interface Mp4TrackSummary {
   handler: 'vide' | 'soun' | string;
@@ -1126,8 +1127,8 @@ async function runFallbackExport(opts: {
 
   // Attempt local FFmpeg transcode to H.264/AAC MP4
   try {
-    const health = await fetch('/api/ffmpeg-health');
-    if (health.ok) {
+    const health = await fetch(buildApiUrl('/api/ffmpeg-health'));
+    if (health.ok && isJsonResponse(health)) {
       const data = (await health.json()) as { available?: boolean };
       if (data.available) {
         onProgress({
@@ -1136,10 +1137,13 @@ async function runFallbackExport(opts: {
           method: 'ffmpeg-mp4',
           message: 'Transcoding to H.264/AAC MP4 via local FFmpeg…',
         });
-        const resp = await fetch(`/api/transcode-mp4?w=${width}&h=${height}&fps=${fps}`, {
-          method: 'POST',
-          body: webmBlob,
-        });
+        const resp = await fetch(
+          buildApiUrl(`/api/transcode-mp4?w=${width}&h=${height}&fps=${fps}`),
+          {
+            method: 'POST',
+            body: webmBlob,
+          }
+        );
         if (resp.ok) {
           const mp4Blob = new Blob([await resp.arrayBuffer()], { type: 'video/mp4' });
           const inspection = await validateExportedBlob(mp4Blob, 'mp4', {

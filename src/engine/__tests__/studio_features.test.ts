@@ -18,6 +18,7 @@ import {
 } from '../../types/appearance';
 import { EXPORT_PLATFORM_PRESETS, triggerBlobDownload } from '../../components/ExportModal';
 import { inspectMp4Container, validateExportedBlob } from '../Mp4Exporter';
+import { buildApiUrl, isJsonResponse } from '../../utils/api';
 import {
   validateDirectMediaUrl,
   validateInstagramUrl,
@@ -348,5 +349,21 @@ describe('Studio Scrolling & MP4 Export Validation', () => {
     expect(() =>
       triggerBlobDownload(new Blob([], { type: 'video/mp4' }), 'empty.mp4')
     ).toThrow();
+  });
+
+  it('includes Apache .htaccess SPA/MIME configuration and production API helpers', () => {
+    const htaccessPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      '../../../public/.htaccess'
+    );
+    const htaccess = fs.readFileSync(htaccessPath, 'utf8');
+    expect(htaccess).toContain('RewriteEngine On');
+    expect(htaccess).toContain('AddType application/zip .viz');
+    expect(htaccess).toContain('RewriteRule ^ index.html [L]');
+
+    expect(buildApiUrl('/api/ffmpeg-health')).toBe('/api/ffmpeg-health');
+    expect(buildApiUrl('api/media-info')).toBe('/api/media-info');
+    expect(isJsonResponse(new Response('{}', { headers: { 'content-type': 'application/json' } }))).toBe(true);
+    expect(isJsonResponse(new Response('<!doctype html>', { headers: { 'content-type': 'text/html' } }))).toBe(false);
   });
 });

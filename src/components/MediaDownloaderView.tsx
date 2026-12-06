@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { AlertCircle, CheckCircle2, Download, ExternalLink, Music, ShieldAlert } from 'lucide-react';
+import { buildApiUrl, isJsonResponse } from '../utils/api';
 import {
   validateDirectMediaUrl,
   validateInstagramUrl,
@@ -61,8 +62,16 @@ export const MediaDownloaderView: React.FC<MediaDownloaderViewProps> = ({ onImpo
     setChecking(true);
     try {
       const resp = await fetch(
-        `/api/media-info?platform=${encodeURIComponent(platform)}&url=${encodeURIComponent(check.normalizedUrl)}`
+        buildApiUrl(
+          `/api/media-info?platform=${encodeURIComponent(platform)}&url=${encodeURIComponent(check.normalizedUrl)}`
+        )
       );
+      if (!isJsonResponse(resp)) {
+        setError(
+          'Media URL inspection requires the optional Node.js backend (/api/media-info), which is unavailable on static file hosting. Upload local MP3, WAV, M4A, OGG, or FLAC audio directly in Studio, or set VITE_API_BASE_URL before building.'
+        );
+        return;
+      }
       const data = (await resp.json()) as MediaPreviewInfo & { error?: string };
       if (!resp.ok || data.error) {
         setError(data.error || `Request failed (${resp.status}).`);
@@ -73,7 +82,7 @@ export const MediaDownloaderView: React.FC<MediaDownloaderViewProps> = ({ onImpo
       setError(
         err instanceof Error
           ? `Could not inspect URL: ${err.message}`
-          : 'Could not reach local media inspection endpoint.'
+          : 'Could not reach media inspection endpoint.'
       );
     } finally {
       setChecking(false);
@@ -88,10 +97,10 @@ export const MediaDownloaderView: React.FC<MediaDownloaderViewProps> = ({ onImpo
 
     try {
       const resp = await fetch(
-        `/api/authorized-download?url=${encodeURIComponent(preview.url)}`
+        buildApiUrl(`/api/authorized-download?url=${encodeURIComponent(preview.url)}`)
       );
-      if (!resp.ok) {
-        const txt = await resp.text();
+      if (!resp.ok || (resp.headers.get('content-type') || '').toLowerCase().includes('text/html')) {
+        const txt = resp.ok ? 'Media download proxy is unavailable on static hosting.' : await resp.text();
         throw new Error(txt || `Download failed (${resp.status})`);
       }
 

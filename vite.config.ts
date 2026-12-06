@@ -1,4 +1,4 @@
-import { defineConfig, type Plugin } from 'vite';
+import { defineConfig, loadEnv, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -272,9 +272,16 @@ function authorizedMediaMiddlewarePlugin(): Plugin {
   };
 }
 
-export default defineConfig({
-  plugins: [react(), localFfmpegFallbackPlugin(), authorizedMediaMiddlewarePlugin()],
-  server: {
-    port: 5173,
-  },
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, process.cwd(), '');
+  const rawBase = (env.VITE_BASE_PATH || '/').trim();
+  const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
+
+  return {
+    base,
+    plugins: [react(), localFfmpegFallbackPlugin(), authorizedMediaMiddlewarePlugin()],
+    server: {
+      port: 5173,
+    },
+  };
 });
