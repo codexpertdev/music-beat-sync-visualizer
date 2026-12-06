@@ -1,3 +1,4 @@
+import type { AppearanceSettings } from '../types/appearance';
 import { getDefaultArtistImage, getDefaultBackgroundImage } from './backgrounds';
 
 export type TemplateCategory = 'All' | 'Spectrum' | '3D & Tunnel' | 'Retro' | 'Minimal' | 'FX';
@@ -19,6 +20,31 @@ export interface ColorTheme {
   secondary: string;
   bgTop: string;
   bgBottom: string;
+  waveformColor?: string;
+  spectrumColor?: string;
+  particleColor?: string;
+  glowColor?: string;
+  gradientStart?: string;
+  gradientEnd?: string;
+  useGradient?: boolean;
+}
+
+export function buildThemeFromAppearance(a: AppearanceSettings): ColorTheme {
+  const sec = a.useGradient ? a.gradientEnd || a.secondary : a.primary;
+  return {
+    id: 'custom',
+    primary: a.spectrum || a.primary,
+    secondary: sec,
+    bgTop: a.primary,
+    bgBottom: a.background,
+    waveformColor: a.waveform,
+    spectrumColor: a.spectrum,
+    particleColor: a.particle,
+    glowColor: a.glow,
+    gradientStart: a.gradientStart,
+    gradientEnd: a.gradientEnd,
+    useGradient: a.useGradient,
+  };
 }
 
 export interface VisualizerTemplate {
@@ -55,6 +81,7 @@ export interface RenderFrameParams {
   showProgress: boolean;
   isPlaying: boolean;
   heroMode?: boolean;
+  exportMode?: boolean;
   nowMs: number;
 }
 
@@ -608,8 +635,10 @@ function drawBackdrop(
     if (imgRatio > canvasRatio) dw = h * imgRatio;
     else dh = w / imgRatio;
     c.drawImage(bgImage, (w - dw) / 2, (h - dh) / 2, dw, dh);
-    c.fillStyle = 'rgba(7, 9, 18, 0.58)';
+    c.globalAlpha = 0.56;
+    c.fillStyle = theme.bgBottom || '#070912';
     c.fillRect(0, 0, w, h);
+    c.globalAlpha = 1;
   } else {
     const gr = c.createRadialGradient(
       w * (0.5 + Math.sin(t * 0.35) * 0.08),
@@ -628,8 +657,8 @@ function drawBackdrop(
     for (let i = 0; i < 26; i++) {
       const sx = ((i * 4219 + t * (8 + (i % 4) * 4)) % w + w) % w;
       const sy = ((i * 2381 + Math.sin(t * 0.5 + i) * 14) % h + h) % h;
-      c.fillStyle = i % 3 === 0 ? theme.secondary : theme.primary;
-      c.globalAlpha = 0.12 + 0.12 * Math.sin(t * 1.5 + i);
+      c.fillStyle = i % 3 === 0 ? (theme.particleColor || theme.secondary) : theme.primary;
+      c.globalAlpha = 0.14 + 0.14 * Math.sin(t * 1.5 + i);
       c.beginPath();
       c.arc(sx, sy, 1 + (i % 3) * 0.8, 0, Math.PI * 2);
       c.fill();
@@ -638,9 +667,10 @@ function drawBackdrop(
   }
 
   // Subtle reactive ambient glow
+  const glowColor = theme.glowColor || theme.primary;
   const glowAlpha = Math.min(0.28, 0.06 + bass * 0.15);
   const amb = c.createRadialGradient(w / 2, h / 2, 10, w / 2, h / 2, Math.max(w, h) * 0.48);
-  amb.addColorStop(0, `${theme.primary}${Math.round(glowAlpha * 255).toString(16).padStart(2, '0')}`);
+  amb.addColorStop(0, `${glowColor}${Math.round(glowAlpha * 255).toString(16).padStart(2, '0')}`);
   amb.addColorStop(1, 'rgba(0,0,0,0)');
   c.fillStyle = amb;
   c.fillRect(0, 0, w, h);
@@ -654,7 +684,7 @@ export function renderVisualizerFrame(params: RenderFrameParams): void {
     templateIndex,
     freqData,
     timeData,
-    theme,
+    theme: rawTheme,
     energy,
     bands,
     bgImage,
@@ -669,10 +699,22 @@ export function renderVisualizerFrame(params: RenderFrameParams): void {
     showProgress,
     isPlaying,
     heroMode = false,
+    exportMode = false,
     nowMs,
   } = params;
 
+  const shadowAmt = (px: number) => (exportMode ? 0 : heroMode ? Math.min(12, px) : px);
+
   const template = VISUALIZER_TEMPLATES[templateIndex] || VISUALIZER_TEMPLATES[0];
+  const theme: ColorTheme = {
+    ...rawTheme,
+    primary: rawTheme.spectrumColor || rawTheme.gradientStart || rawTheme.primary,
+    secondary:
+      rawTheme.useGradient === false
+        ? rawTheme.spectrumColor || rawTheme.primary
+        : rawTheme.gradientEnd || rawTheme.secondary,
+    bgTop: rawTheme.id === 'custom' ? `${rawTheme.bgTop}38` : rawTheme.bgTop,
+  };
   const artistFrame: ArtistFrameStyle = params.artistFrame || 'circle';
   const effectiveBg = bgImage || (params.disableDefaultBg ? null : getDefaultBackgroundImage(template.defaultBgId));
   const effectivePhoto = coverImage || getDefaultArtistImage();
@@ -733,7 +775,7 @@ export function renderVisualizerFrame(params: RenderFrameParams): void {
       grad.addColorStop(1, theme.secondary);
       c.strokeStyle = grad;
       c.shadowColor = theme.primary;
-      c.shadowBlur = heroMode ? 12 : 20;
+      c.shadowBlur = shadowAmt(20);
       c.lineWidth = Math.max(2.5, w / 340);
 
       for (let i = 0; i < n; i++) {
@@ -766,7 +808,7 @@ export function renderVisualizerFrame(params: RenderFrameParams): void {
       const ringR = minDim * (0.2 + bass * 0.055);
       c.strokeStyle = theme.secondary;
       c.shadowColor = theme.secondary;
-      c.shadowBlur = 22;
+      c.shadowBlur = shadowAmt(22);
 
       // Mirror inner & outer spikes
       for (let i = 0; i < n; i++) {
@@ -1525,7 +1567,7 @@ export function renderVisualizerFrame(params: RenderFrameParams): void {
       const discR = minDim * (0.18 + bass * 0.025);
       const flareCount = Math.min(96, n);
       c.shadowColor = theme.primary;
-      c.shadowBlur = 24;
+      c.shadowBlur = shadowAmt(24);
 
       for (let i = 0; i < flareCount; i++) {
         const a = (i / flareCount) * Math.PI * 2 + t * 0.18;
@@ -1591,7 +1633,7 @@ export function renderVisualizerFrame(params: RenderFrameParams): void {
       const bw = Math.max(2, step * 0.58);
 
       c.shadowColor = theme.primary;
-      c.shadowBlur = 14;
+      c.shadowBlur = shadowAmt(14);
       for (let i = 0; i < barCount; i++) {
         const symIdx = Math.abs(i - barCount / 2);
         const v = getSpectrumValue(freqData, symIdx, barCount / 2, isPlaying, t) * energy;
@@ -1633,7 +1675,7 @@ export function renderVisualizerFrame(params: RenderFrameParams): void {
         // Strand dots
         c.fillStyle = theme.primary;
         c.shadowColor = theme.primary;
-        c.shadowBlur = 12;
+        c.shadowBlur = shadowAmt(12);
         c.beginPath();
         c.arc(x, y1, 3.5 + v * 4, 0, Math.PI * 2);
         c.fill();
@@ -1760,8 +1802,8 @@ export function renderVisualizerFrame(params: RenderFrameParams): void {
 
   // Optional bottom subtle sine accent
   if (!heroMode && showWave) {
-    c.globalAlpha = 0.22;
-    c.strokeStyle = theme.secondary;
+    c.globalAlpha = 0.28;
+    c.strokeStyle = theme.waveformColor || theme.secondary;
     c.shadowBlur = 0;
     c.lineWidth = 2;
     c.beginPath();

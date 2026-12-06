@@ -167,6 +167,14 @@ export interface LayerNode {
   raw?: Record<string, unknown>;
 }
 
+export interface VizImportDiagnostics {
+  warnings: string[];
+  missingAssets: string[];
+  unsupportedComponents: string[];
+  resolvedAssetsCount: number;
+  supportedLayersCount: number;
+}
+
 export interface VizPackage {
   id: string;
   name: string;
@@ -177,6 +185,7 @@ export interface VizPackage {
   assets: Record<string, { url: string; mime: string; width?: number; height?: number }>;
   /** Nested compositions indexed by Avee composition index for composition:N references */
   compositionLayers: Record<number, LayerNode[]>;
+  diagnostics?: VizImportDiagnostics;
 }
 
 export interface AveeProp<T = unknown> {

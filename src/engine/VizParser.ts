@@ -191,29 +191,77 @@ function resolveLocalAssetId(rawRef: string, assets: VizPackage['assets']): stri
  * Parses an Avee `.viz` or nested `.viz.zip` archive into a structured `VizPackage`.
  */
 export async function parseVizArchive(buffer: ArrayBuffer, fileName: string): Promise<VizPackage> {
-  let entries = unzipSync(new Uint8Array(buffer));
+  if (!buffer || buffer.byteLength === 0) {
+    throw new Error(`"${fileName}" is empty (0 bytes).`);
+  }
 
-  // Handle wrapper zips such as `viz file 262.viz.zip`, nested `.viz` files, or subfolder scene.json
-  const findSceneKey = (map: Record<string, Uint8Array>) =>
-    Object.keys(map).find((k) => k.toLowerCase() === 'scene.json') ||
-    Object.keys(map).find((k) => /(^|\/)scene\.json$/i.test(k));
+  const rawBytes = new Uint8Array(buffer);
+  const headText = new TextDecoder().decode(rawBytes.subarray(0, 64)).trimStart();
 
-  let sceneKey = findSceneKey(entries);
-  if (!sceneKey) {
-    const nestedKey = Object.keys(entries).find((k) => k.toLowerCase().endsWith('.viz'));
-    if (nestedKey) {
-      entries = unzipSync(entries[nestedKey]);
-      sceneKey = findSceneKey(entries);
+  let entries: Record<string, Uint8Array> = {};
+  let scene: AveeSceneJson | null = null;
+
+  // Support raw JSON `.viz` files as well as ZIP-compressed Avee archives
+  if (headText.startsWith('{')) {
+    try {
+      scene = JSON.parse(new TextDecoder().decode(rawBytes)) as AveeSceneJson;
+    } catch (err) {
+      throw new Error(
+        `Invalid JSON inside "${fileName}": ${err instanceof Error ? err.message : 'Malformed JSON'}`
+      );
+    }
+  } else if (headText.startsWith('<')) {
+    throw new Error(
+      `Unsupported XML-based configuration in "${fileName}". Only Avee JSON scene.json .viz archives are supported.`
+    );
+  } else {
+    try {
+      entries = unzipSync(rawBytes);
+    } catch (err) {
+      throw new Error(
+        `Corrupted or invalid .viz ZIP archive "${fileName}": ${err instanceof Error ? err.message : 'Unzip failed'}`
+      );
+    }
+
+    // Handle wrapper zips such as `viz file 262.viz.zip`, nested `.viz` files, or subfolder scene.json
+    const findSceneKey = (map: Record<string, Uint8Array>) =>
+      Object.keys(map).find((k) => k.toLowerCase() === 'scene.json') ||
+      Object.keys(map).find((k) => /(^|\/)scene\.json$/i.test(k));
+
+    let sceneKey = findSceneKey(entries);
+    if (!sceneKey) {
+      const nestedKey = Object.keys(entries).find((k) => k.toLowerCase().endsWith('.viz'));
+      if (nestedKey) {
+        try {
+          entries = unzipSync(entries[nestedKey]);
+          sceneKey = findSceneKey(entries);
+        } catch {
+          throw new Error(`Nested .viz archive "${nestedKey}" inside "${fileName}" is corrupted.`);
+        }
+      }
+    }
+
+    const sceneBytes = sceneKey ? entries[sceneKey] : undefined;
+    if (!sceneBytes) {
+      const xmlFallback = Object.keys(entries).find((k) => k.toLowerCase().endsWith('.xml'));
+      if (xmlFallback) {
+        throw new Error(
+          `Found XML configuration "${xmlFallback}" instead of Avee scene.json inside "${fileName}".`
+        );
+      }
+      throw new Error('Invalid .viz package: scene.json was not found inside the archive.');
+    }
+
+    try {
+      scene = JSON.parse(new TextDecoder().decode(sceneBytes)) as AveeSceneJson;
+    } catch (err) {
+      throw new Error(
+        `Invalid scene.json in "${fileName}": ${err instanceof Error ? err.message : 'JSON parse error'}`
+      );
     }
   }
 
-  const sceneBytes = sceneKey ? entries[sceneKey] : undefined;
-  if (!sceneBytes) {
-    throw new Error('Invalid .viz package: scene.json was not found inside the archive.');
-  }
-
-  const scene = JSON.parse(new TextDecoder().decode(sceneBytes)) as AveeSceneJson;
-  const comps = Array.isArray(scene.compositions) ? scene.compositions : [];
+  const comps = Array.isArray(scene?.compositions) ? scene.compositions : [];
   if (!comps.length) {
     throw new Error('Invalid scene.json: no compositions array found.');
   }
@@ -232,27 +280,33 @@ export async function parseVizArchive(buffer: ArrayBuffer, fileName: string): Pr
 
   const audioProviders: AudioProviderConfig[] = [];
   const compositionLayers: Record<number, LayerNode[]> = {};
+  const unsupportedSet = new Set<string>();
+  const missingAssetsSet = new Set<string>();
+  const warnings: string[] = [];
+  let supportedLayersCount = 0;
+
+  const SUPPORTED_TYPES = new Set([
+    'Composition',
+    'AudioProvider',
+    'Bars',
+    'Waveform',
+    'Particles',
+    'Image',
+    'Text',
+    'AppLogo',
+    'BlurEffect',
+    'MotionBlurEffect',
+    'RgbSplitEffect',
+    'MirrorEffect',
+  ]);
 
   const parseElement = (el: Record<string, unknown>, compIdx: number, elIdx: number, stack: number[]): LayerNode => {
     const rawType = String(el.objType || el.v || 'Image');
-    const type: LayerType = (
-      [
-        'Composition',
-        'AudioProvider',
-        'Bars',
-        'Waveform',
-        'Particles',
-        'Image',
-        'Text',
-        'AppLogo',
-        'BlurEffect',
-        'MotionBlurEffect',
-        'RgbSplitEffect',
-        'MirrorEffect',
-      ].includes(rawType)
-        ? rawType
-        : 'Image'
-    ) as LayerType;
+    if (!SUPPORTED_TYPES.has(rawType)) {
+      unsupportedSet.add(rawType);
+    }
+    const type: LayerType = (SUPPORTED_TYPES.has(rawType) ? rawType : 'Image') as LayerType;
+    if (type !== 'AudioProvider') supportedLayersCount++;
 
     const [px, py] = parseVec2(propVal(el, 'position', '0.5 0.5'), [0.5, 0.5]);
     const [sx, sy] = parseVec2(propVal(el, 'scale', '1.0 1.0'), [1.0, 1.0]);
@@ -335,13 +389,17 @@ export async function parseVizArchive(buffer: ArrayBuffer, fileName: string): Pr
       };
     } else if (type === 'Particles') {
       const custom = String(propVal(el, 'customImage', 'internalres:particle_circle_blur4'));
+      const resolvedId = resolveLocalAssetId(custom, assets);
+      if (custom.startsWith('local:') && !resolvedId) {
+        missingAssetsSet.add(custom.slice(6));
+      }
       baseNode.particles = {
         count: Math.min(350, Number(propVal(el, 'CountLimit', 140)) || 140),
         particleScale: Number(propVal(el, 'particleScale', 2.2)) || 2.2,
         spawnTime: Number(propVal(el, 'spawnTime', 0.02)) || 0.02,
         color: aveeColorToCss(propVal(el, 'color', -1), '#7dd3fc'),
         internalRes: custom.startsWith('internalres:') ? custom : undefined,
-        assetId: resolveLocalAssetId(custom, assets),
+        assetId: resolvedId,
         mirrorX: Number(propVal(el, 'mirrorX', 0)) !== 0,
         speed: 1,
       };
@@ -357,10 +415,18 @@ export async function parseVizArchive(buffer: ArrayBuffer, fileName: string): Pr
         baseNode.sourceComposition = refIdx;
         baseNode.children = stack.includes(refIdx) ? [] : buildComposition(refIdx, stack.concat(compIdx));
       } else {
+        const resolvedId = resolveLocalAssetId(custom, assets);
+        const resolvedMaskId = resolveLocalAssetId(mask, assets);
+        if (custom.startsWith('local:') && !resolvedId) {
+          missingAssetsSet.add(custom.slice(6));
+        }
+        if (mask.startsWith('local:') && !resolvedMaskId) {
+          missingAssetsSet.add(mask.slice(6));
+        }
         baseNode.image = {
-          assetId: resolveLocalAssetId(custom, assets),
+          assetId: resolvedId,
           internalRes: custom.startsWith('internalres:') ? custom : undefined,
-          maskAssetId: resolveLocalAssetId(mask, assets),
+          maskAssetId: resolvedMaskId,
           maskInternalRes: mask.startsWith('internalres:') ? mask : undefined,
           maskCompositionIndex: maskCompMatch ? Number(maskCompMatch[1]) : undefined,
           circleMask: String(propVal(el, 'Shape', 'None')) === 'Circle',
@@ -409,7 +475,8 @@ export async function parseVizArchive(buffer: ArrayBuffer, fileName: string): Pr
 
   const rootLayers = buildComposition(0, []);
 
-  // Also append unreferenced compositions (common in Avee templates where comp 1..N are stacked)
+  // Collect unreferenced compositions and order background/image-only compositions BEFORE
+  // foreground visualizers so embedded background photos do not paint over Bars/Particles.
   const referenced = new Set<number>([0]);
   for (const comp of comps) {
     for (const el of comp.elements || []) {
@@ -422,10 +489,13 @@ export async function parseVizArchive(buffer: ArrayBuffer, fileName: string): Pr
     }
   }
 
+  const backgroundComps: LayerNode[] = [];
+  const foregroundComps: LayerNode[] = [];
+
   for (let i = 1; i < comps.length; i++) {
     const built = buildComposition(i, []);
     if (!referenced.has(i) && built.length) {
-      rootLayers.push({
+      const compNode: LayerNode = {
         id: `viz-comp-${i}`,
         type: 'Composition',
         name: comps[i]._name ? `${comps[i]._name} ${i}` : `Composition ${i}`,
@@ -441,8 +511,28 @@ export async function parseVizArchive(buffer: ArrayBuffer, fileName: string): Pr
         bindings: [],
         sourceComposition: i,
         children: built,
-      });
+      };
+      const isBackgroundOnly = built.every(
+        (child) => child.type === 'Image' || child.type === 'AudioProvider'
+      );
+      if (isBackgroundOnly) backgroundComps.push(compNode);
+      else foregroundComps.push(compNode);
     }
+  }
+
+  const orderedLayers = [...backgroundComps, ...rootLayers, ...foregroundComps];
+
+  const unsupportedComponents = Array.from(unsupportedSet);
+  const missingAssets = Array.from(missingAssetsSet);
+  if (unsupportedComponents.length) {
+    warnings.push(
+      `Unsupported Avee element(s) adapted as fallback layers: ${unsupportedComponents.join(', ')}`
+    );
+  }
+  if (missingAssets.length) {
+    warnings.push(
+      `Missing embedded resource(s) referenced in scene.json: ${missingAssets.join(', ')}`
+    );
   }
 
   return {
@@ -450,9 +540,16 @@ export async function parseVizArchive(buffer: ArrayBuffer, fileName: string): Pr
     name: fileName.replace(/\.(viz|zip)$/i, ''),
     sourceVersion: String(scene.ver ?? '10'),
     compositionsCount: comps.length,
-    layers: rootLayers,
+    layers: orderedLayers,
     audioProviders,
     assets,
     compositionLayers,
+    diagnostics: {
+      warnings,
+      missingAssets,
+      unsupportedComponents,
+      resolvedAssetsCount: Object.keys(assets).length,
+      supportedLayersCount,
+    },
   };
 }

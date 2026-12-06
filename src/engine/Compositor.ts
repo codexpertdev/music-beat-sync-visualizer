@@ -1,4 +1,5 @@
 import lottie, { type AnimationItem } from 'lottie-web';
+import type { AppearanceSettings } from '../types/appearance';
 import type { AudioAnalysisFrame } from '../types/audio';
 import type { AudioProviderConfig, BlendMode, LayerNode } from '../types/viz';
 import { sampleAudioProvider } from './BeatAnalyzer';
@@ -15,6 +16,9 @@ export interface RenderContextOptions {
   songTitle: string;
   artistName: string;
   artworkUrl?: string;
+  showProgress?: boolean;
+  colorOverrides?: Partial<AppearanceSettings>;
+  applyGlobalColors?: boolean;
 }
 
 interface LottieRuntime {
@@ -157,7 +161,9 @@ export class Compositor {
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, w, h);
-    ctx.fillStyle = backgroundColor;
+    ctx.fillStyle = opts.applyGlobalColors && opts.colorOverrides?.background
+      ? opts.colorOverrides.background
+      : backgroundColor;
     ctx.fillRect(0, 0, w, h);
 
     if (opts.backgroundImage && opts.backgroundImage.complete && opts.backgroundImage.naturalWidth > 0) {
@@ -176,8 +182,14 @@ export class Compositor {
     // Subtle beat-reactive ambient backdrop pulse
     const beatPulse = frame.beat.beatIntensity * 0.16 * globalIntensity;
     if (beatPulse > 0.01) {
+      const glowHex = opts.applyGlobalColors ? (opts.colorOverrides?.glow || opts.colorOverrides?.primary) : undefined;
       const bgGrad = ctx.createRadialGradient(w / 2, h / 2, 10, w / 2, h / 2, Math.max(w, h) * 0.65);
-      bgGrad.addColorStop(0, `rgba(56, 189, 248, ${beatPulse.toFixed(3)})`);
+      if (glowHex && /^#[0-9a-f]{6}$/i.test(glowHex)) {
+        const alphaByte = Math.round(beatPulse * 255).toString(16).padStart(2, '0');
+        bgGrad.addColorStop(0, `${glowHex}${alphaByte}`);
+      } else {
+        bgGrad.addColorStop(0, `rgba(56, 189, 248, ${beatPulse.toFixed(3)})`);
+      }
       bgGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
       ctx.fillStyle = bgGrad;
       ctx.fillRect(0, 0, w, h);
@@ -209,11 +221,11 @@ export class Compositor {
     }
 
     // Subtle bottom playback progress bar
-    if (frame.durationSec > 0) {
+    if (opts.showProgress !== false && frame.durationSec > 0) {
       const pct = Math.max(0, Math.min(1, frame.timeSec / frame.durationSec));
       ctx.fillStyle = 'rgba(255,255,255,0.12)';
       ctx.fillRect(0, h - 4, w, 4);
-      ctx.fillStyle = '#38bdf8';
+      ctx.fillStyle = (opts.applyGlobalColors && opts.colorOverrides?.primary) || '#38bdf8';
       ctx.fillRect(0, h - 4, w * pct, 4);
     }
 
@@ -351,16 +363,16 @@ export class Compositor {
 
       switch (layer.type) {
         case 'Bars':
-          this.renderBars(ctx, layer, mod.scaleX, mod.scaleY, audioProviders, frame, w, h, globalIntensity);
+          this.renderBars(ctx, layer, mod.scaleX, mod.scaleY, audioProviders, frame, w, h, globalIntensity, opts);
           break;
         case 'Waveform':
-          this.renderWaveform(ctx, layer, mod.scaleX, mod.scaleY, frame, w, h, globalIntensity);
+          this.renderWaveform(ctx, layer, mod.scaleX, mod.scaleY, frame, w, h, globalIntensity, opts);
           break;
         case 'Particles':
-          this.renderParticles(ctx, layer, mod.scaleX, mod.scaleY, mod.animSpeedMult, frame, w, h, globalIntensity);
+          this.renderParticles(ctx, layer, mod.scaleX, mod.scaleY, mod.animSpeedMult, frame, w, h, globalIntensity, opts);
           break;
         case 'Image':
-          this.renderImageLayer(ctx, layer, mod.scaleX, mod.scaleY, w, h);
+          this.renderImageLayer(ctx, layer, mod.scaleX, mod.scaleY, w, h, opts);
           break;
         case 'Lottie':
           this.renderLottieLayer(ctx, layer, mod.scaleX, mod.scaleY, mod.animSpeedMult, mod.beatSeekPhase, dt, w, h);
@@ -433,7 +445,8 @@ export class Compositor {
     frame: AudioAnalysisFrame,
     w: number,
     h: number,
-    globalIntensity: number
+    globalIntensity: number,
+    opts: RenderContextOptions
   ): void {
     const cfg = layer.bars;
     if (!cfg) return;
@@ -444,12 +457,26 @@ export class Compositor {
     const baseRadius = minDim * 0.52 * Math.max(0.08, scaleX) * cfg.radius;
     const maxLen = minDim * 0.28 * cfg.heightScale * cfg.barHeightMultiplier * globalIntensity * Math.max(0.25, scaleY * 2.2);
 
+    const layerOverride = opts.colorOverrides?.layerColors?.[layer.id];
+    const cFrom =
+      layerOverride ||
+      (opts.applyGlobalColors ? opts.colorOverrides?.spectrum || opts.colorOverrides?.gradientStart : undefined) ||
+      cfg.colorFrom;
+    const cTo =
+      layerOverride ||
+      (opts.applyGlobalColors
+        ? opts.colorOverrides?.useGradient === false
+          ? cFrom
+          : opts.colorOverrides?.gradientEnd || opts.colorOverrides?.secondary
+        : undefined) ||
+      cfg.colorTo;
+
     const grad = ctx.createLinearGradient(-baseRadius, -baseRadius, baseRadius, baseRadius);
-    grad.addColorStop(0, cfg.colorFrom);
-    grad.addColorStop(1, cfg.colorTo);
+    grad.addColorStop(0, cFrom);
+    grad.addColorStop(1, cTo);
     ctx.strokeStyle = grad;
     ctx.fillStyle = grad;
-    ctx.shadowColor = cfg.colorFrom;
+    ctx.shadowColor = (opts.applyGlobalColors && opts.colorOverrides?.glow) || cFrom;
 
     if (cfg.shapePath === 'HorizontalLine') {
       const spanW = w * Math.min(0.92, Math.max(0.35, scaleX * 1.8));
@@ -550,11 +577,21 @@ export class Compositor {
     frame: AudioAnalysisFrame,
     w: number,
     h: number,
-    globalIntensity: number
+    globalIntensity: number,
+    opts: RenderContextOptions
   ): void {
     const cfg = layer.bars;
-    const c1 = cfg?.colorFrom || '#38bdf8';
-    const c2 = cfg?.colorTo || '#34d399';
+    const layerOverride = opts.colorOverrides?.layerColors?.[layer.id];
+    const c1 =
+      layerOverride ||
+      (opts.applyGlobalColors ? opts.colorOverrides?.waveform : undefined) ||
+      cfg?.colorFrom ||
+      '#38bdf8';
+    const c2 =
+      layerOverride ||
+      (opts.applyGlobalColors ? opts.colorOverrides?.secondary : undefined) ||
+      cfg?.colorTo ||
+      '#34d399';
     const spanW = w * Math.min(0.95, Math.max(0.4, scaleX));
     const amp = h * 0.28 * scaleY * globalIntensity;
     const wave = frame.waveform;
@@ -563,7 +600,7 @@ export class Compositor {
     grad.addColorStop(1, c2);
 
     ctx.strokeStyle = grad;
-    ctx.shadowColor = c1;
+    ctx.shadowColor = (opts.applyGlobalColors && opts.colorOverrides?.glow) || c1;
     ctx.lineWidth = Math.max(2.5, h * 0.0045);
     ctx.beginPath();
     const step = Math.max(1, Math.floor(wave.length / 240));
@@ -585,7 +622,8 @@ export class Compositor {
     frame: AudioAnalysisFrame,
     w: number,
     h: number,
-    globalIntensity: number
+    globalIntensity: number,
+    opts: RenderContextOptions
   ): void {
     const cfg = layer.particles;
     if (!cfg) return;
@@ -597,8 +635,12 @@ export class Compositor {
     const spreadX = w * 0.48 * Math.min(1.4, Math.max(0.4, scaleX));
     const spreadY = h * 0.48 * Math.min(1.4, Math.max(0.4, scaleY));
 
-    ctx.fillStyle = cfg.color;
-    ctx.shadowColor = cfg.color;
+    const pColor =
+      opts.colorOverrides?.layerColors?.[layer.id] ||
+      (opts.applyGlobalColors ? opts.colorOverrides?.particle : undefined) ||
+      cfg.color;
+    ctx.fillStyle = pColor;
+    ctx.shadowColor = (opts.applyGlobalColors && opts.colorOverrides?.glow) || pColor;
 
     for (let i = 0; i < count; i++) {
       const bin = frame.bins[i % Math.min(256, frame.bins.length)] || 0;
@@ -627,7 +669,8 @@ export class Compositor {
     scaleX: number,
     scaleY: number,
     w: number,
-    h: number
+    h: number,
+    opts: RenderContextOptions
   ): void {
     const cfg = layer.image;
     if (!cfg) return;
@@ -684,7 +727,15 @@ export class Compositor {
       ctx.clip();
     }
 
-    if (maskDrawable && this.workCanvas) {
+    const tintColor = opts.colorOverrides?.layerColors?.[layer.id] || cfg.color;
+    const needsTint =
+      Boolean(tintColor) &&
+      tintColor !== '#ffffff' &&
+      tintColor !== '#fff' &&
+      tintColor !== 'hsla(0, 0%, 100%, 1.000)' &&
+      !tintColor.endsWith('100%, 1.000)');
+
+    if ((maskDrawable || needsTint) && this.workCanvas) {
       const wctx = this.workCanvas.getContext('2d');
       if (wctx) {
         const mw = Math.max(1, Math.round(drawW));
@@ -696,8 +747,17 @@ export class Compositor {
         wctx.clearRect(0, 0, mw, mh);
         wctx.globalCompositeOperation = 'source-over';
         wctx.drawImage(drawable, 0, 0, mw, mh);
-        wctx.globalCompositeOperation = 'destination-in';
-        wctx.drawImage(maskDrawable, 0, 0, mw, mh);
+        if (needsTint) {
+          wctx.globalCompositeOperation = 'source-atop';
+          wctx.globalAlpha = 0.72;
+          wctx.fillStyle = tintColor;
+          wctx.fillRect(0, 0, mw, mh);
+          wctx.globalAlpha = 1;
+        }
+        if (maskDrawable) {
+          wctx.globalCompositeOperation = 'destination-in';
+          wctx.drawImage(maskDrawable, 0, 0, mw, mh);
+        }
         wctx.globalCompositeOperation = 'source-over';
         ctx.drawImage(this.workCanvas, 0, 0, mw, mh, -drawW / 2, -drawH / 2, drawW, drawH);
         return;
@@ -778,8 +838,13 @@ export class Compositor {
       .replaceAll('{bpm}', String(frame.beat.bpm));
 
     const scaledSize = Math.round((cfg.fontSize || 28) * (opts.height / 720) * ((scaleX + scaleY) * 0.5));
-    ctx.fillStyle = cfg.color || '#ffffff';
-    ctx.shadowColor = '#00d5ff';
+    const textColor =
+      opts.colorOverrides?.layerColors?.[layer.id] ||
+      (opts.applyGlobalColors ? opts.colorOverrides?.primary : undefined) ||
+      cfg.color ||
+      '#ffffff';
+    ctx.fillStyle = textColor;
+    ctx.shadowColor = (opts.applyGlobalColors && opts.colorOverrides?.glow) || '#00d5ff';
     ctx.font = `600 ${Math.max(12, scaledSize)}px Inter, system-ui, sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';

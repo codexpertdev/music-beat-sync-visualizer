@@ -42,10 +42,22 @@ export interface ExportSettings {
   startSec: number;
   endSec: number;
   fileName: string;
+  presetId?: string;
+  aspectRatio?: string;
+  backgroundId?: string;
 }
 
 export interface ExportProgress {
-  phase: 'idle' | 'decoding' | 'rendering' | 'muxing' | 'transcoding' | 'done' | 'error';
+  phase:
+    | 'idle'
+    | 'decoding'
+    | 'initializing'
+    | 'rendering'
+    | 'encoding'
+    | 'muxing'
+    | 'transcoding'
+    | 'done'
+    | 'error';
   progress: number; // 0..1
   message: string;
   method?: 'webcodecs-mp4' | 'ffmpeg-mp4' | 'mediarecorder-webm';
