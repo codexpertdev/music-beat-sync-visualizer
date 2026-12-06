@@ -21,6 +21,7 @@ import type {
   TrackItem,
 } from './types/project';
 import type { VizPackage } from './types/viz';
+import type { ImageDimensions, ImageFitMode } from './utils/imagePlacement';
 import {
   DEFAULT_BACKGROUNDS,
   getDefaultBackgroundImage,
@@ -137,8 +138,11 @@ export default function App() {
   const [energyVal, setEnergyVal] = useState<number>(80);
   const [bands, setBands] = useState<number>(64);
   const [bgName, setBgName] = useState<string>('Upload background image');
+  const [bgDims, setBgDims] = useState<ImageDimensions | null>(null);
+  const [bgFit, setBgFit] = useState<ImageFitMode>('cover');
   const [defaultBgId, setDefaultBgId] = useState<string>('auto');
   const [coverName, setCoverName] = useState<string>('Upload artist / cover');
+  const [coverDims, setCoverDims] = useState<ImageDimensions | null>(null);
   const [artistFrame, setArtistFrame] = useState<ArtistFrameStyle>('circle');
   const [customTitle, setCustomTitle] = useState<string>('');
   const [customArtist, setCustomArtist] = useState<string>('');
@@ -177,8 +181,10 @@ export default function App() {
   const mediaDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
   const connectedElementsRef = useRef<WeakSet<HTMLAudioElement>>(new WeakSet());
   const bgImageRef = useRef<HTMLImageElement | null>(null);
+  const bgFileRef = useRef<File | null>(null);
   const bgUrlRef = useRef<string | null>(null);
   const coverImageRef = useRef<HTMLImageElement | null>(null);
+  const coverFileRef = useRef<File | null>(null);
   const coverUrlRef = useRef<string | null>(null);
   const tracksRef = useRef<LocalTrack[]>([]);
   const compositorRef = useRef<Compositor | null>(null);
@@ -207,6 +213,7 @@ export default function App() {
     energy: 0.8,
     bands: 64,
     defaultBgId: 'auto',
+    bgFit: 'cover' as ImageFitMode,
     artistFrame: 'circle' as ArtistFrameStyle,
     showTitle: true,
     showWave: true,
@@ -240,6 +247,7 @@ export default function App() {
       energy: energyVal / 100,
       bands,
       defaultBgId,
+      bgFit,
       artistFrame,
       showTitle,
       showWave,
@@ -259,6 +267,7 @@ export default function App() {
     energyVal,
     bands,
     defaultBgId,
+    bgFit,
     artistFrame,
     showTitle,
     showWave,
@@ -276,6 +285,20 @@ export default function App() {
     const parts = format.split('x').map(Number);
     return [parts[0] || 1280, parts[1] || 720];
   }, [format]);
+
+  // Separate HiDPI preview backing size so uploaded high-res backgrounds stay crisp on Retina
+  // displays without changing layout proportions or overwriting original export source resolution.
+  const [previewWidth, previewHeight] = useMemo(() => {
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const maxEdge = Math.max(canvasWidth, canvasHeight);
+    const bgMaxEdge = bgDims ? Math.max(bgDims.width, bgDims.height) : 0;
+    const targetMaxEdge = Math.min(2560, Math.max(maxEdge * Math.min(2, dpr), bgMaxEdge));
+    const scale = Math.max(1, targetMaxEdge / Math.max(1, maxEdge));
+    return [
+      Math.max(16, Math.round(canvasWidth * scale) & ~1),
+      Math.max(16, Math.round(canvasHeight * scale) & ~1),
+    ];
+  }, [canvasWidth, canvasHeight, bgDims]);
 
   const resolutionLabel = useMemo(() => {
     const ratio =
@@ -488,10 +511,19 @@ export default function App() {
       URL.revokeObjectURL(bgUrlRef.current);
     }
     const url = URL.createObjectURL(file);
+    bgFileRef.current = file;
     bgUrlRef.current = url;
     const im = new Image();
     im.onload = () => {
-      bgImageRef.current = im;
+      const ready = im.decode ? im.decode().catch(() => {}) : Promise.resolve();
+      void ready.then(() => {
+        if (bgUrlRef.current !== url) return;
+        bgImageRef.current = im;
+        setBgDims({
+          width: im.naturalWidth || im.width,
+          height: im.naturalHeight || im.height,
+        });
+      });
     };
     im.src = url;
     setBgName(file.name);
@@ -502,7 +534,9 @@ export default function App() {
       URL.revokeObjectURL(bgUrlRef.current);
       bgUrlRef.current = null;
     }
+    bgFileRef.current = null;
     bgImageRef.current = null;
+    setBgDims(null);
     setBgName('Upload background image');
     if (bgInputRef.current) bgInputRef.current.value = '';
   };
@@ -513,10 +547,19 @@ export default function App() {
       URL.revokeObjectURL(coverUrlRef.current);
     }
     const url = URL.createObjectURL(file);
+    coverFileRef.current = file;
     coverUrlRef.current = url;
     const im = new Image();
     im.onload = () => {
-      coverImageRef.current = im;
+      const ready = im.decode ? im.decode().catch(() => {}) : Promise.resolve();
+      void ready.then(() => {
+        if (coverUrlRef.current !== url) return;
+        coverImageRef.current = im;
+        setCoverDims({
+          width: im.naturalWidth || im.width,
+          height: im.naturalHeight || im.height,
+        });
+      });
     };
     im.src = url;
     setCoverName(file.name);
@@ -527,7 +570,9 @@ export default function App() {
       URL.revokeObjectURL(coverUrlRef.current);
       coverUrlRef.current = null;
     }
+    coverFileRef.current = null;
     coverImageRef.current = null;
+    setCoverDims(null);
     setCoverName('Upload artist / cover');
     if (coverInputRef.current) coverInputRef.current.value = '';
   };
@@ -686,6 +731,7 @@ export default function App() {
             height: viz.height,
             backgroundColor: '#080a11',
             backgroundImage: selectedBg,
+            backgroundFit: cfg.bgFit,
             globalIntensity: cfg.energy * 1.25,
             globalGlow: 1,
             songTitle: cfg.trackName,
@@ -707,6 +753,7 @@ export default function App() {
             energy: cfg.energy,
             bands: cfg.bands,
             bgImage: selectedBg,
+            bgFit: cfg.bgFit,
             disableDefaultBg: cfg.defaultBgId === 'none',
             coverImage: coverImageRef.current,
             artistFrame: cfg.artistFrame,
@@ -927,6 +974,7 @@ export default function App() {
         renderOpts: {
           backgroundColor: cfg.appearance.background || '#080a11',
           backgroundImage: resolvedExportBg,
+          backgroundFit: cfg.bgFit,
           globalIntensity: cfg.energy * 1.25,
           globalGlow: 1,
           songTitle: cfg.trackName,
@@ -955,6 +1003,7 @@ export default function App() {
                 energy: cfg.energy,
                 bands: cfg.bands,
                 bgImage: resolvedExportBg,
+                bgFit: cfg.bgFit,
                 disableDefaultBg: disableDefBg,
                 coverImage: coverImageRef.current,
                 artistFrame: cfg.artistFrame,
@@ -1377,15 +1426,15 @@ export default function App() {
                   className="canvas-frame"
                   style={{
                     aspectRatio: `${canvasWidth} / ${canvasHeight}`,
-                    width: canvasWidth < canvasHeight ? 'auto' : '100%',
-                    height: canvasWidth < canvasHeight ? '520px' : 'auto',
+                    width: '100%',
+                    maxWidth: `calc(560px * ${canvasWidth} / ${canvasHeight})`,
                   }}
                 >
                   <canvas
                     ref={vizCanvasRef}
                     id="vizCanvas"
-                    width={canvasWidth}
-                    height={canvasHeight}
+                    width={previewWidth}
+                    height={previewHeight}
                   />
                   <div className="canvas-top">
                     <span className="live">
@@ -1673,6 +1722,11 @@ export default function App() {
                     </button>
                   )}
                 </div>
+                {coverDims && (
+                  <small style={{ color: '#8b98ae', fontSize: 10 }}>
+                    Original source: {coverDims.width} × {coverDims.height} px
+                  </small>
+                )}
                 <input
                   ref={coverInputRef}
                   id="coverInput"
@@ -1724,6 +1778,19 @@ export default function App() {
                     </button>
                   )}
                 </div>
+                {bgDims && (
+                  <small style={{ color: '#8b98ae', fontSize: 10 }}>
+                    Original source: {bgDims.width} × {bgDims.height} px
+                  </small>
+                )}
+                <select
+                  value={bgFit}
+                  onChange={(e) => setBgFit(e.target.value as ImageFitMode)}
+                  title="Background framing mode"
+                >
+                  <option value="cover">Background Fit: Cover (Fill Frame)</option>
+                  <option value="contain">Background Fit: Contain (No Crop)</option>
+                </select>
                 <input
                   ref={bgInputRef}
                   id="bgInput"

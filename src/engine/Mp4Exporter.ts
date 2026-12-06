@@ -39,7 +39,15 @@ export interface ExportResult {
   audioCodec?: string;
 }
 
-const H264_PROFILES = ['avc1.640028', 'avc1.4d002a', 'avc1.42001f', 'avc1.42E01E', 'avc1.4d001f'];
+const H264_PROFILES = [
+  'avc1.640032',
+  'avc1.64002a',
+  'avc1.640028',
+  'avc1.4d002a',
+  'avc1.42001f',
+  'avc1.42E01E',
+  'avc1.4d001f',
+];
 
 interface CachedDecodedAudio {
   audioBuffer: AudioBuffer;
@@ -812,6 +820,8 @@ async function runWebCodecsMp4Export(opts: {
     canvas.height = height;
     const ctx = canvas.getContext('2d', { alpha: false });
     if (!ctx) throw new Error('Could not initialize 2D export canvas.');
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
 
     const offlineAnalyzer = new BeatAnalyzer(2048);
     offlineAnalyzer.setSensitivity(beatSensitivity);

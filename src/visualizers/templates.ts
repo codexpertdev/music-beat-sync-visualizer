@@ -1,4 +1,11 @@
 import type { AppearanceSettings } from '../types/appearance';
+import {
+  type ImageFitMode,
+  computeImagePlacement,
+  drawBackgroundImageHighQuality,
+  getIntrinsicDimensions,
+  isImageReady,
+} from '../utils/imagePlacement';
 import { getDefaultArtistImage, getDefaultBackgroundImage } from './backgrounds';
 
 export type TemplateCategory = 'All' | 'Spectrum' | '3D & Tunnel' | 'Retro' | 'Minimal' | 'FX';
@@ -68,6 +75,7 @@ export interface RenderFrameParams {
   energy: number;
   bands: number;
   bgImage: HTMLImageElement | null;
+  bgFit?: ImageFitMode;
   disableDefaultBg?: boolean;
   coverImage: HTMLImageElement | null;
   artistFrame?: ArtistFrameStyle;
@@ -450,15 +458,22 @@ function drawFramedArtistPhoto(
     if (rot) c.rotate(rot);
     clipFn();
     c.clip();
-    if (img && img.complete && (img.naturalWidth > 0 || img.width > 0)) {
-      const iw = img.naturalWidth || img.width || 512;
-      const ih = img.naturalHeight || img.height || 512;
-      const ratio = iw / Math.max(1, ih);
-      let dw = size;
-      let dh = size;
-      if (ratio > 1) dw = dh * ratio;
-      else dh = dw / ratio;
-      c.drawImage(img, -dw / 2, -dh / 2, dw, dh);
+    if (isImageReady(img)) {
+      const dims = getIntrinsicDimensions(img)!;
+      const rect = computeImagePlacement(dims.width, dims.height, size, size, 'cover');
+      c.imageSmoothingEnabled = true;
+      c.imageSmoothingQuality = 'high';
+      c.drawImage(
+        img,
+        0,
+        0,
+        dims.width,
+        dims.height,
+        rect.dx - size / 2,
+        rect.dy - size / 2,
+        rect.dw,
+        rect.dh
+      );
     } else {
       const grad = c.createLinearGradient(-size / 2, -size / 2, size / 2, size / 2);
       grad.addColorStop(0, theme.primary);
@@ -586,13 +601,22 @@ function drawCoverSquare(
   drawRoundedRect(c, x, y, size, size, radius);
   c.clip();
 
-  if (coverImage) {
-    const imgRatio = coverImage.width / Math.max(1, coverImage.height);
-    let drawW = size;
-    let drawH = size;
-    if (imgRatio > 1) drawW = drawH * imgRatio;
-    else drawH = drawW / imgRatio;
-    c.drawImage(coverImage, x + (size - drawW) / 2, y + (size - drawH) / 2, drawW, drawH);
+  if (isImageReady(coverImage)) {
+    const dims = getIntrinsicDimensions(coverImage)!;
+    const rect = computeImagePlacement(dims.width, dims.height, size, size, 'cover');
+    c.imageSmoothingEnabled = true;
+    c.imageSmoothingQuality = 'high';
+    c.drawImage(
+      coverImage,
+      0,
+      0,
+      dims.width,
+      dims.height,
+      x + rect.dx,
+      y + rect.dy,
+      rect.dw,
+      rect.dh
+    );
   } else {
     const grad = c.createLinearGradient(x, y, x + size, y + size);
     grad.addColorStop(0, theme.primary);
@@ -622,23 +646,14 @@ function drawBackdrop(
   w: number,
   h: number,
   bgImage: HTMLImageElement | null,
+  bgFit: ImageFitMode,
   theme: ColorTheme,
   bass: number,
   t: number
 ) {
   c.clearRect(0, 0, w, h);
-  if (bgImage) {
-    const imgRatio = bgImage.width / Math.max(1, bgImage.height);
-    const canvasRatio = w / Math.max(1, h);
-    let dw = w;
-    let dh = h;
-    if (imgRatio > canvasRatio) dw = h * imgRatio;
-    else dh = w / imgRatio;
-    c.drawImage(bgImage, (w - dw) / 2, (h - dh) / 2, dw, dh);
-    c.globalAlpha = 0.56;
-    c.fillStyle = theme.bgBottom || '#070912';
-    c.fillRect(0, 0, w, h);
-    c.globalAlpha = 1;
+  if (isImageReady(bgImage)) {
+    drawBackgroundImageHighQuality(c, bgImage, w, h, bgFit, theme.bgBottom || '#070912');
   } else {
     const gr = c.createRadialGradient(
       w * (0.5 + Math.sin(t * 0.35) * 0.08),
@@ -720,7 +735,7 @@ export function renderVisualizerFrame(params: RenderFrameParams): void {
   const effectivePhoto = coverImage || getDefaultArtistImage();
 
   const { bass, mid, high, t } = computeBandMetrics(freqData, isPlaying, nowMs, energy);
-  drawBackdrop(c, w, h, effectiveBg, theme, bass, t);
+  drawBackdrop(c, w, h, effectiveBg, params.bgFit || 'cover', theme, bass, t);
 
   const n = heroMode ? 48 : Math.max(16, Math.min(bands, 128));
   const cx = w / 2;

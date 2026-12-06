@@ -2,6 +2,11 @@ import lottie, { type AnimationItem } from 'lottie-web';
 import type { AppearanceSettings } from '../types/appearance';
 import type { AudioAnalysisFrame } from '../types/audio';
 import type { AudioProviderConfig, BlendMode, LayerNode } from '../types/viz';
+import {
+  type ImageFitMode,
+  drawBackgroundImageHighQuality,
+  isImageReady,
+} from '../utils/imagePlacement';
 import { sampleAudioProvider } from './BeatAnalyzer';
 import { evaluateLayerModulation } from './BeatModulator';
 import { getInternalTexture } from './InternalTextures';
@@ -11,6 +16,7 @@ export interface RenderContextOptions {
   height: number;
   backgroundColor: string;
   backgroundImage?: HTMLImageElement | null;
+  backgroundFit?: ImageFitMode;
   globalIntensity: number;
   globalGlow: number;
   songTitle: string;
@@ -160,23 +166,25 @@ export class Compositor {
 
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
     ctx.clearRect(0, 0, w, h);
-    ctx.fillStyle = opts.applyGlobalColors && opts.colorOverrides?.background
-      ? opts.colorOverrides.background
-      : backgroundColor;
+    const bgColor =
+      opts.applyGlobalColors && opts.colorOverrides?.background
+        ? opts.colorOverrides.background
+        : backgroundColor;
+    ctx.fillStyle = bgColor;
     ctx.fillRect(0, 0, w, h);
 
-    if (opts.backgroundImage && opts.backgroundImage.complete && opts.backgroundImage.naturalWidth > 0) {
-      const img = opts.backgroundImage;
-      const imgRatio = img.naturalWidth / Math.max(1, img.naturalHeight);
-      const canvasRatio = w / Math.max(1, h);
-      let dw = w;
-      let dh = h;
-      if (imgRatio > canvasRatio) dw = h * imgRatio;
-      else dh = w / imgRatio;
-      ctx.drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh);
-      ctx.fillStyle = 'rgba(7, 9, 18, 0.45)';
-      ctx.fillRect(0, 0, w, h);
+    if (isImageReady(opts.backgroundImage)) {
+      drawBackgroundImageHighQuality(
+        ctx,
+        opts.backgroundImage,
+        w,
+        h,
+        opts.backgroundFit || 'cover',
+        bgColor
+      );
     }
 
     // Subtle beat-reactive ambient backdrop pulse
@@ -744,6 +752,8 @@ export class Compositor {
           this.workCanvas.width = Math.max(w, mw);
           this.workCanvas.height = Math.max(h, mh);
         }
+        wctx.imageSmoothingEnabled = true;
+        wctx.imageSmoothingQuality = 'high';
         wctx.clearRect(0, 0, mw, mh);
         wctx.globalCompositeOperation = 'source-over';
         wctx.drawImage(drawable, 0, 0, mw, mh);
@@ -759,11 +769,15 @@ export class Compositor {
           wctx.drawImage(maskDrawable, 0, 0, mw, mh);
         }
         wctx.globalCompositeOperation = 'source-over';
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(this.workCanvas, 0, 0, mw, mh, -drawW / 2, -drawH / 2, drawW, drawH);
         return;
       }
     }
 
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(drawable, -drawW / 2, -drawH / 2, drawW, drawH);
   }
 

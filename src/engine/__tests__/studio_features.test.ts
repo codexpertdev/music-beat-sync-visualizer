@@ -20,6 +20,11 @@ import { EXPORT_PLATFORM_PRESETS, triggerBlobDownload } from '../../components/E
 import { inspectMp4Container, validateExportedBlob } from '../Mp4Exporter';
 import { buildApiUrl, isJsonResponse } from '../../utils/api';
 import {
+  computeImagePlacement,
+  drawBackgroundImageHighQuality,
+  getIntrinsicDimensions,
+} from '../../utils/imagePlacement';
+import {
   validateDirectMediaUrl,
   validateInstagramUrl,
   validateYouTubeUrl,
@@ -365,5 +370,82 @@ describe('Studio Scrolling & MP4 Export Validation', () => {
     expect(buildApiUrl('api/media-info')).toBe('/api/media-info');
     expect(isJsonResponse(new Response('{}', { headers: { 'content-type': 'application/json' } }))).toBe(true);
     expect(isJsonResponse(new Response('<!doctype html>', { headers: { 'content-type': 'text/html' } }))).toBe(false);
+  });
+});
+
+describe('Image Resolution Preservation (1376 x 768 Source)', () => {
+  it('reads authoritative intrinsic naturalWidth/naturalHeight instead of display attributes', () => {
+    const fakeImg = {
+      complete: true,
+      width: 640,
+      height: 360,
+      naturalWidth: 1376,
+      naturalHeight: 768,
+    } as unknown as HTMLImageElement;
+
+    expect(getIntrinsicDimensions(fakeImg)).toEqual({ width: 1376, height: 768 });
+  });
+
+  it('preserves 1376x768 aspect ratio across 1920x1080, 1280x720, 1080x1920, and 1080x1080 exports', () => {
+    const srcRatio = 1376 / 768;
+
+    const fullHdCover = computeImagePlacement(1376, 768, 1920, 1080, 'cover');
+    expect(fullHdCover.dw / fullHdCover.dh).toBeCloseTo(srcRatio, 5);
+    expect(fullHdCover.dh).toBe(1080);
+    expect(fullHdCover.dw).toBeGreaterThanOrEqual(1920);
+
+    const hdContain = computeImagePlacement(1376, 768, 1280, 720, 'contain');
+    expect(hdContain.dw / hdContain.dh).toBeCloseTo(srcRatio, 5);
+    expect(hdContain.dw).toBe(1280);
+    expect(hdContain.dh).toBeLessThanOrEqual(720);
+
+    const reelContain = computeImagePlacement(1376, 768, 1080, 1920, 'contain');
+    expect(reelContain.dw / reelContain.dh).toBeCloseTo(srcRatio, 5);
+    expect(reelContain.dw).toBe(1080);
+    expect(reelContain.dh).toBeCloseTo(1080 / srcRatio, 3);
+
+    const squareCover = computeImagePlacement(1376, 768, 1080, 1080, 'cover');
+    expect(squareCover.dw / squareCover.dh).toBeCloseTo(srcRatio, 5);
+    expect(squareCover.dh).toBe(1080);
+    expect(squareCover.dw).toBeGreaterThan(1080);
+  });
+
+  it('draws background from full 1376x768 intrinsic rect with high smoothing quality', () => {
+    const drawCalls: Array<unknown[]> = [];
+    const fillAlphas: number[] = [];
+    const ctx = {
+      imageSmoothingEnabled: false,
+      imageSmoothingQuality: 'low' as ImageSmoothingQuality,
+      globalAlpha: 1,
+      fillStyle: '',
+      save() {},
+      restore() {},
+      fillRect() {
+        fillAlphas.push(this.globalAlpha);
+      },
+      createRadialGradient() {
+        return { addColorStop() {} };
+      },
+      drawImage(...args: unknown[]) {
+        drawCalls.push(args);
+      },
+    } as unknown as CanvasRenderingContext2D;
+
+    const fakeImg = {
+      complete: true,
+      width: 1376,
+      height: 768,
+      naturalWidth: 1376,
+      naturalHeight: 768,
+    } as unknown as HTMLImageElement;
+
+    drawBackgroundImageHighQuality(ctx, fakeImg, 1920, 1080, 'cover');
+
+    expect(ctx.imageSmoothingEnabled).toBe(true);
+    expect(ctx.imageSmoothingQuality).toBe('high');
+    expect(drawCalls.length).toBe(1);
+    expect(drawCalls[0].slice(1, 5)).toEqual([0, 0, 1376, 768]);
+    // Confirm no 0.56 opaque center wash-out fill was painted
+    expect(fillAlphas).not.toContain(0.56);
   });
 });
