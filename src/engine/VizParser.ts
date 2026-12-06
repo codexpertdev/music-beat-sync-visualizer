@@ -171,23 +171,43 @@ function normalizeBlendMode(raw: string): BlendMode {
   return 'Alpha';
 }
 
+function resolveLocalAssetId(rawRef: string, assets: VizPackage['assets']): string | undefined {
+  const m = rawRef.match(/^local:(.+)$/);
+  if (!m) return undefined;
+  const target = m[1].trim();
+  if (assets[target]) return target;
+  const targetLower = target.toLowerCase();
+  const targetBase = targetLower.split('/').pop() || targetLower;
+  const keys = Object.keys(assets);
+  const exactCi = keys.find((k) => k.toLowerCase() === targetLower);
+  if (exactCi) return exactCi;
+  return keys.find((k) => {
+    const kb = k.toLowerCase().split('/').pop() || k.toLowerCase();
+    return kb === targetBase;
+  });
+}
+
 /**
  * Parses an Avee `.viz` or nested `.viz.zip` archive into a structured `VizPackage`.
  */
 export async function parseVizArchive(buffer: ArrayBuffer, fileName: string): Promise<VizPackage> {
   let entries = unzipSync(new Uint8Array(buffer));
 
-  // Handle wrapper zips such as `viz file 262.viz.zip` or nested `.viz` files
-  if (!entries['scene.json']) {
-    const nestedKey = Object.keys(entries).find(
-      (k) => k.toLowerCase().endsWith('.viz') || k.toLowerCase().endsWith('scene.json')
-    );
-    if (nestedKey && nestedKey.toLowerCase().endsWith('.viz')) {
+  // Handle wrapper zips such as `viz file 262.viz.zip`, nested `.viz` files, or subfolder scene.json
+  const findSceneKey = (map: Record<string, Uint8Array>) =>
+    Object.keys(map).find((k) => k.toLowerCase() === 'scene.json') ||
+    Object.keys(map).find((k) => /(^|\/)scene\.json$/i.test(k));
+
+  let sceneKey = findSceneKey(entries);
+  if (!sceneKey) {
+    const nestedKey = Object.keys(entries).find((k) => k.toLowerCase().endsWith('.viz'));
+    if (nestedKey) {
       entries = unzipSync(entries[nestedKey]);
+      sceneKey = findSceneKey(entries);
     }
   }
 
-  const sceneBytes = entries['scene.json'];
+  const sceneBytes = sceneKey ? entries[sceneKey] : undefined;
   if (!sceneBytes) {
     throw new Error('Invalid .viz package: scene.json was not found inside the archive.');
   }
@@ -315,23 +335,21 @@ export async function parseVizArchive(buffer: ArrayBuffer, fileName: string): Pr
       };
     } else if (type === 'Particles') {
       const custom = String(propVal(el, 'customImage', 'internalres:particle_circle_blur4'));
-      const localMatch = custom.match(/^local:(.+)$/);
       baseNode.particles = {
         count: Math.min(350, Number(propVal(el, 'CountLimit', 140)) || 140),
         particleScale: Number(propVal(el, 'particleScale', 2.2)) || 2.2,
         spawnTime: Number(propVal(el, 'spawnTime', 0.02)) || 0.02,
         color: aveeColorToCss(propVal(el, 'color', -1), '#7dd3fc'),
         internalRes: custom.startsWith('internalres:') ? custom : undefined,
-        assetId: localMatch && assets[localMatch[1]] ? localMatch[1] : undefined,
+        assetId: resolveLocalAssetId(custom, assets),
         mirrorX: Number(propVal(el, 'mirrorX', 0)) !== 0,
         speed: 1,
       };
     } else if (type === 'Image') {
       const custom = String(propVal(el, 'customImage', ''));
       const mask = String(propVal(el, 'MaskImage', ''));
-      const localMatch = custom.match(/^local:(.+)$/);
       const compMatch = custom.match(/^composition:(\d+)$/);
-      const maskLocal = mask.match(/^local:(.+)$/);
+      const maskCompMatch = mask.match(/^composition:(\d+)$/);
 
       if (compMatch) {
         const refIdx = Number(compMatch[1]);
@@ -340,10 +358,11 @@ export async function parseVizArchive(buffer: ArrayBuffer, fileName: string): Pr
         baseNode.children = stack.includes(refIdx) ? [] : buildComposition(refIdx, stack.concat(compIdx));
       } else {
         baseNode.image = {
-          assetId: localMatch && assets[localMatch[1]] ? localMatch[1] : undefined,
+          assetId: resolveLocalAssetId(custom, assets),
           internalRes: custom.startsWith('internalres:') ? custom : undefined,
-          maskAssetId: maskLocal && assets[maskLocal[1]] ? maskLocal[1] : undefined,
+          maskAssetId: resolveLocalAssetId(mask, assets),
           maskInternalRes: mask.startsWith('internalres:') ? mask : undefined,
+          maskCompositionIndex: maskCompMatch ? Number(maskCompMatch[1]) : undefined,
           circleMask: String(propVal(el, 'Shape', 'None')) === 'Circle',
           keepAspectRatio: Number(propVal(el, 'keepAspectRatio', 1)) !== 0,
           color: aveeColorToCss(propVal(el, 'Color', '1 1 1 1'), '#ffffff'),

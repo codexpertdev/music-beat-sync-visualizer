@@ -103,6 +103,7 @@ export interface ImageConfig {
   compositionIndex?: number;
   maskAssetId?: string;
   maskInternalRes?: string;
+  maskCompositionIndex?: number;
   circleMask: boolean;
   keepAspectRatio: boolean;
   color: string;

@@ -1,918 +1,1939 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import gsap from 'gsap';
-import {
-  Download,
-  ImagePlus,
-  Maximize2,
-  Music,
-  Pause,
-  Play,
-  RotateCcw,
-  Square,
-  Upload,
-  Volume2,
-  VolumeX,
-} from 'lucide-react';
-import { AudioMetersPanel } from './components/AudioMetersPanel';
-import { ExportModal } from './components/ExportModal';
-import { LayerInspector } from './components/LayerInspector';
-import { TemplateBrowser } from './components/TemplateBrowser';
-import { loadAnimationFile } from './engine/AnimationAssetLoader';
-import { AudioEngine, DEFAULT_EQ_BANDS } from './engine/AudioEngine';
-import { createIdleAnalysisFrame } from './engine/BeatAnalyzer';
-import { BUILTIN_STUDIO_PRESETS } from './engine/BuiltinPresets';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BeatAnalyzer, createIdleAnalysisFrame } from './engine/BeatAnalyzer';
+import { VIZ_PACK_PRESETS } from './engine/BuiltinPresets';
 import { Compositor } from './engine/Compositor';
-import { exportVisualizationVideo } from './engine/Mp4Exporter';
 import { parseVizArchive } from './engine/VizParser';
-import type { AudioAnalysisFrame, EqBand } from './types/audio';
-import type {
-  ExportProgress,
-  ExportSettings,
-  StudioPresetSummary,
-  TrackItem,
-  UploadedAnimationAsset,
-} from './types/project';
-import type { AudioProviderConfig, LayerNode } from './types/viz';
+import type { StudioPresetSummary } from './types/project';
+import type { VizPackage } from './types/viz';
+import {
+  DEFAULT_BACKGROUNDS,
+  getDefaultBackgroundImage,
+} from './visualizers/backgrounds';
+import {
+  ARTIST_FRAME_STYLES,
+  COLOR_THEMES,
+  TEMPLATE_CATEGORIES,
+  VISUALIZER_TEMPLATES,
+  renderVisualizerFrame,
+  type ArtistFrameStyle,
+  type TemplateCategory,
+} from './visualizers/templates';
 
-function formatTime(sec: number): string {
-  if (!Number.isFinite(sec) || sec < 0) return '00:00';
-  const m = Math.floor(sec / 60);
-  const s = Math.floor(sec % 60);
-  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+type ViewId =
+  | 'home'
+  | 'library'
+  | 'visualizer'
+  | 'templates'
+  | 'playlists'
+  | 'recent'
+  | 'favorites';
+
+interface LocalTrack {
+  file: File;
+  name: string;
+  format: string;
+  url: string;
+  duration: number;
 }
 
-function updateLayerTree(
-  nodes: LayerNode[],
-  id: string,
-  updater: (l: LayerNode) => LayerNode
-): LayerNode[] {
-  return nodes.map((n) => {
-    if (n.id === id) return updater(n);
-    if (n.children) return { ...n, children: updateLayerTree(n.children, id, updater) };
-    return n;
-  });
+interface PlaylistItem {
+  name: string;
+  tracks: number[];
 }
 
-function deleteFromLayerTree(nodes: LayerNode[], id: string): LayerNode[] {
-  return nodes
-    .filter((n) => n.id !== id)
-    .map((n) => (n.children ? { ...n, children: deleteFromLayerTree(n.children, id) } : n));
-}
-
-function moveInLayerTree(nodes: LayerNode[], id: string, dir: -1 | 1): LayerNode[] {
-  const idx = nodes.findIndex((n) => n.id === id);
-  if (idx >= 0) {
-    const nextIdx = idx + dir;
-    if (nextIdx < 0 || nextIdx >= nodes.length) return nodes;
-    const copy = [...nodes];
-    [copy[idx], copy[nextIdx]] = [copy[nextIdx], copy[idx]];
-    return copy;
+declare global {
+  interface Window {
+    musicoDesktop?: {
+      exportMp4: (
+        bytes: ArrayBuffer,
+        width: number,
+        height: number
+      ) => Promise<{ canceled?: boolean; filePath?: string; error?: string }>;
+    };
+    webkitAudioContext?: typeof AudioContext;
   }
-  return nodes.map((n) => (n.children ? { ...n, children: moveInLayerTree(n.children, id, dir) } : n));
 }
 
-export const App: React.FC = () => {
-  const audioEngineRef = useRef<AudioEngine | null>(null);
+const PALETTE_COLORS = COLOR_THEMES.map((t) => t.primary);
+
+function fmt(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return '00:00';
+  return `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(Math.floor(sec % 60)).padStart(2, '0')}`;
+}
+
+function getCrumbLabel(view: ViewId): string {
+  if (view === 'home') return 'Overview';
+  if (view === 'templates') return 'Default Visualizers';
+  return view.charAt(0).toUpperCase() + view.slice(1);
+}
+
+export default function App() {
+  const [view, setView] = useState<ViewId>('home');
+  const [tracks, setTracks] = useState<LocalTrack[]>([]);
+  const [current, setCurrent] = useState<number>(-1);
+  const [playing, setPlaying] = useState<boolean>(false);
+  const [muted, setMuted] = useState<boolean>(false);
+  const [currentTime, setCurrentTime] = useState<number>(0);
+  const [totalTime, setTotalTime] = useState<number>(0);
+
+  const [styleIndex, setStyleIndex] = useState<number>(0);
+  const [activeCategory, setActiveCategory] = useState<TemplateCategory>('All');
+  const [defaultGalleryCategory, setDefaultGalleryCategory] = useState<TemplateCategory>('All');
+  const [importedVizProjects, setImportedVizProjects] = useState<VizPackage[]>([]);
+  const [activeViz, setActiveViz] = useState<VizPackage | null>(null);
+  const [activeVizPresetId, setActiveVizPresetId] = useState<string | null>(null);
+  const [loadingVizId, setLoadingVizId] = useState<string | null>(null);
+  const [vizDragging, setVizDragging] = useState<boolean>(false);
+  const [vizError, setVizError] = useState<string | null>(null);
+  const [color, setColor] = useState<string>(COLOR_THEMES[0].primary);
+  const [energyVal, setEnergyVal] = useState<number>(80);
+  const [bands, setBands] = useState<number>(64);
+  const [bgName, setBgName] = useState<string>('Upload background image');
+  const [defaultBgId, setDefaultBgId] = useState<string>('auto');
+  const [coverName, setCoverName] = useState<string>('Upload artist / cover');
+  const [artistFrame, setArtistFrame] = useState<ArtistFrameStyle>('circle');
+  const [customTitle, setCustomTitle] = useState<string>('');
+  const [customArtist, setCustomArtist] = useState<string>('');
+  const [format, setFormat] = useState<string>('1280x720');
+  const [showTitle, setShowTitle] = useState<boolean>(true);
+  const [showWave, setShowWave] = useState<boolean>(true);
+  const [showProgress, setShowProgress] = useState<boolean>(true);
+
+  const [playlists, setPlaylists] = useState<PlaylistItem[]>([]);
+  const [favorites, setFavorites] = useState<Set<number>>(() => new Set());
+  const [recent, setRecent] = useState<number[]>([]);
+  const [search, setSearch] = useState<string>('');
+  const [exporting, setExporting] = useState<boolean>(false);
+
+  const audioInputRef = useRef<HTMLInputElement | null>(null);
+  const bgInputRef = useRef<HTMLInputElement | null>(null);
+  const coverInputRef = useRef<HTMLInputElement | null>(null);
+  const vizInputRef = useRef<HTMLInputElement | null>(null);
+  const vizCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const heroCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const previewCanvasRefs = useRef<Record<string, HTMLCanvasElement | null>>({});
+
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const ctxRef = useRef<AudioContext | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const sourceRef = useRef<MediaElementAudioSourceNode | null>(null);
+  const mediaDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
+  const connectedElementsRef = useRef<WeakSet<HTMLAudioElement>>(new WeakSet());
+  const bgImageRef = useRef<HTMLImageElement | null>(null);
+  const bgUrlRef = useRef<string | null>(null);
+  const coverImageRef = useRef<HTMLImageElement | null>(null);
+  const coverUrlRef = useRef<string | null>(null);
+  const tracksRef = useRef<LocalTrack[]>([]);
   const compositorRef = useRef<Compositor | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const previewBoxRef = useRef<HTMLDivElement>(null);
-  const beatBadgeRef = useRef<HTMLDivElement>(null);
-  const audioInputRef = useRef<HTMLInputElement>(null);
-  const artworkInputRef = useRef<HTMLInputElement>(null);
-  const exportAbortRef = useRef<AbortController | null>(null);
+  const beatAnalyzerRef = useRef<BeatAnalyzer | null>(null);
+  const activeVizRef = useRef<VizPackage | null>(null);
+  const importedVizRef = useRef<VizPackage[]>([]);
+  const startClockRef = useRef<number>(Date.now());
 
-  if (!audioEngineRef.current) audioEngineRef.current = new AudioEngine();
   if (!compositorRef.current) compositorRef.current = new Compositor();
+  if (!beatAnalyzerRef.current) beatAnalyzerRef.current = new BeatAnalyzer(2048);
 
-  const [track, setTrack] = useState<TrackItem | null>(null);
-  const [isPlaying, setIsPlaying] = useState(false);
-  const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
-  const [volume, setVolume] = useState(0.85);
-  const [muted, setMuted] = useState(false);
-  const [eqBands, setEqBands] = useState<EqBand[]>(() => DEFAULT_EQ_BANDS.map((b) => ({ ...b })));
-  const [sensitivity, setSensitivity] = useState(1.1);
+  useEffect(() => {
+    activeVizRef.current = activeViz;
+  }, [activeViz]);
 
-  const [songTitle, setSongTitle] = useState('BeatSync Studio');
-  const [artistName, setArtistName] = useState('Upload a track to start');
-  const [artworkUrl, setArtworkUrl] = useState<string | undefined>(undefined);
+  useEffect(() => {
+    importedVizRef.current = importedVizProjects;
+  }, [importedVizProjects]);
 
-  const [activePresetId, setActivePresetId] = useState<string>(BUILTIN_STUDIO_PRESETS[0].id);
-  const [loadingPresetId, setLoadingPresetId] = useState<string | null>(null);
-  const [layers, setLayers] = useState<LayerNode[]>(() => BUILTIN_STUDIO_PRESETS[0].buildLayers?.() || []);
-  const [audioProviders, setAudioProviders] = useState<AudioProviderConfig[]>([]);
-  const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null);
-  const [uploadedAssets, setUploadedAssets] = useState<UploadedAnimationAsset[]>([]);
-
-  const [previewResolution, setPreviewResolution] = useState('1280x720');
-  const [bgColor, setBgColor] = useState('#03060e');
-  const [globalIntensity, setGlobalIntensity] = useState(1.0);
-  const [globalGlow, setGlobalGlow] = useState(75);
-  const [audioDragging, setAudioDragging] = useState(false);
-
-  const [liveFrame, setLiveFrame] = useState<AudioAnalysisFrame>(() => createIdleAnalysisFrame(0));
-  const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
-  const [exportOpen, setExportOpen] = useState(false);
-  const [exportProgress, setExportProgress] = useState<ExportProgress>({
-    phase: 'idle',
+  // Mirror latest render state into refs for the 60fps canvas animation loop
+  const renderConfigRef = useRef({
+    styleIndex: 0,
+    theme: COLOR_THEMES[0],
+    energy: 0.8,
+    bands: 64,
+    defaultBgId: 'auto',
+    artistFrame: 'circle' as ArtistFrameStyle,
+    showTitle: true,
+    showWave: true,
+    showProgress: true,
+    isPlaying: false,
     progress: 0,
-    message: '',
+    currentTimeLabel: '00:00',
+    totalTimeLabel: '00:00',
+    trackName: 'YOUR MUSIC TITLE',
+    artistName: 'MUSICO STUDIO',
   });
 
-  const showToast = useCallback((msg: string, error = false) => {
-    setToast({ msg, error });
-    window.setTimeout(() => {
-      setToast((curr) => (curr?.msg === msg ? null : curr));
-    }, 3400);
+  useEffect(() => {
+    tracksRef.current = tracks;
+  }, [tracks]);
+
+  useEffect(() => {
+    const theme = COLOR_THEMES.find((t) => t.primary === color) || COLOR_THEMES[0];
+    const activeName = current >= 0 && tracks[current] ? tracks[current].name : '';
+    const progress = totalTime > 0 ? Math.min(1, Math.max(0, currentTime / totalTime)) : 0;
+
+    renderConfigRef.current = {
+      styleIndex,
+      theme,
+      energy: energyVal / 100,
+      bands,
+      defaultBgId,
+      artistFrame,
+      showTitle,
+      showWave,
+      showProgress,
+      isPlaying: playing,
+      progress,
+      currentTimeLabel: fmt(currentTime),
+      totalTimeLabel: fmt(totalTime),
+      trackName: customTitle.trim() || activeName || 'YOUR MUSIC TITLE',
+      artistName:
+        customArtist.trim() ||
+        (current >= 0 && tracks[current] ? `${tracks[current].format} · Local file` : 'MUSICO STUDIO'),
+    };
+  }, [
+    styleIndex,
+    color,
+    energyVal,
+    bands,
+    defaultBgId,
+    artistFrame,
+    showTitle,
+    showWave,
+    showProgress,
+    playing,
+    currentTime,
+    totalTime,
+    customTitle,
+    customArtist,
+    current,
+    tracks,
+  ]);
+
+  const [canvasWidth, canvasHeight] = useMemo(() => {
+    const parts = format.split('x').map(Number);
+    return [parts[0] || 1280, parts[1] || 720];
+  }, [format]);
+
+  const resolutionLabel = useMemo(() => {
+    const ratio =
+      canvasWidth / canvasHeight === 1 ? '1:1' : canvasWidth < canvasHeight ? '9:16' : '16:9';
+    return `${ratio} · ${canvasWidth} × ${canvasHeight}`;
+  }, [canvasWidth, canvasHeight]);
+
+  const setupAudioGraph = useCallback((el: HTMLAudioElement) => {
+    try {
+      if (!ctxRef.current) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        const audioCtx = new AudioCtx();
+        const analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 2048;
+        analyser.smoothingTimeConstant = 0.82;
+        const mediaDest = audioCtx.createMediaStreamDestination();
+        ctxRef.current = audioCtx;
+        analyserRef.current = analyser;
+        mediaDestRef.current = mediaDest;
+      }
+
+      const audioCtx = ctxRef.current;
+      const analyser = analyserRef.current;
+      const mediaDest = mediaDestRef.current;
+      if (!audioCtx || !analyser || !mediaDest) return;
+
+      if (!connectedElementsRef.current.has(el)) {
+        if (sourceRef.current) {
+          try {
+            sourceRef.current.disconnect();
+          } catch {
+            // ignore disconnect errors on ended source
+          }
+        }
+        const source = audioCtx.createMediaElementSource(el);
+        source.connect(analyser);
+        analyser.connect(audioCtx.destination);
+        analyser.connect(mediaDest);
+        sourceRef.current = source;
+        connectedElementsRef.current.add(el);
+      }
+
+      if (audioCtx.state === 'suspended') {
+        void audioCtx.resume();
+      }
+    } catch (err) {
+      console.warn(err);
+    }
   }, []);
 
-  // Wire HTMLAudioElement lifecycle listeners
-  useEffect(() => {
-    const engine = audioEngineRef.current!;
-    const el = engine.audio;
+  const playTrack = useCallback(
+    (index: number, listOverride?: LocalTrack[]) => {
+      const list = listOverride ?? tracksRef.current;
+      const target = list[index];
+      if (!target) return;
 
-    const onTime = () => setCurrentTime(el.currentTime || 0);
-    const onMeta = () => {
-      const d = Number.isFinite(el.duration) ? el.duration : 0;
-      setDuration(d);
-    };
-    const onEnded = () => setIsPlaying(false);
-    const onPlay = () => setIsPlaying(true);
-    const onPause = () => setIsPlaying(false);
-    const onError = () => {
-      setIsPlaying(false);
-      showToast('Audio playback failed: unsupported format or corrupted file.', true);
-    };
+      if (audioRef.current) {
+        audioRef.current.pause();
+      }
 
-    el.addEventListener('timeupdate', onTime);
-    el.addEventListener('loadedmetadata', onMeta);
-    el.addEventListener('ended', onEnded);
-    el.addEventListener('play', onPlay);
-    el.addEventListener('pause', onPause);
-    el.addEventListener('error', onError);
+      beatAnalyzerRef.current?.reset();
 
-    return () => {
-      el.removeEventListener('timeupdate', onTime);
-      el.removeEventListener('loadedmetadata', onMeta);
-      el.removeEventListener('ended', onEnded);
-      el.removeEventListener('play', onPlay);
-      el.removeEventListener('pause', onPause);
-      el.removeEventListener('error', onError);
-    };
-  }, [showToast]);
+      const el = new Audio(target.url);
+      el.preload = 'metadata';
+      el.muted = muted;
+      audioRef.current = el;
+      setCurrent(index);
+      setCurrentTime(0);
+      setTotalTime(target.duration || 0);
 
-  // Real-time render loop
-  const stateRef = useRef({
-    layers,
-    audioProviders,
-    bgColor,
-    globalIntensity,
-    globalGlow,
-    songTitle,
-    artistName,
-    artworkUrl,
-  });
-  stateRef.current = {
-    layers,
-    audioProviders,
-    bgColor,
-    globalIntensity,
-    globalGlow,
-    songTitle,
-    artistName,
-    artworkUrl,
+      el.onloadedmetadata = () => {
+        const dur = el.duration;
+        setTotalTime(dur);
+        setTracks((prev) =>
+          prev.map((item, idx) => (idx === index ? { ...item, duration: dur } : item))
+        );
+      };
+
+      el.ontimeupdate = () => {
+        setCurrentTime(el.currentTime);
+      };
+
+      el.onplay = () => {
+        setPlaying(true);
+        setupAudioGraph(el);
+      };
+
+      el.onpause = () => {
+        setPlaying(false);
+      };
+
+      el.onended = () => {
+        const currentList = tracksRef.current;
+        if (currentList.length) {
+          playTrack((index + 1) % currentList.length);
+        }
+      };
+
+      el.onerror = () => {
+        alert('This audio format could not be played by this browser. Try MP3, WAV or M4A.');
+      };
+
+      setupAudioGraph(el);
+      el.play()
+        .then(() => {
+          setPlaying(true);
+          setupAudioGraph(el);
+        })
+        .catch(() => {
+          setPlaying(false);
+        });
+
+      setRecent((prev) => [...prev, index].slice(-30));
+    },
+    [muted, setupAudioGraph]
+  );
+
+  const handleAudioFiles = (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const added: LocalTrack[] = [];
+    Array.from(fileList).forEach((f) => {
+      if (
+        !f.type.startsWith('audio/') &&
+        !/\.(mp3|wav|m4a|aac|ogg|flac|opus|webm)$/i.test(f.name)
+      ) {
+        return;
+      }
+      added.push({
+        file: f,
+        name: f.name.replace(/\.[^.]+$/, ''),
+        format: (f.name.split('.').pop() || 'AUDIO').toUpperCase(),
+        url: URL.createObjectURL(f),
+        duration: 0,
+      });
+    });
+
+    if (!added.length) return;
+    const nextTracks = [...tracksRef.current, ...added];
+    tracksRef.current = nextTracks;
+    setTracks(nextTracks);
+
+    if (current < 0) {
+      playTrack(0, nextTracks);
+    }
   };
 
+  const togglePlay = () => {
+    const el = audioRef.current;
+    if (!el) {
+      if (tracks.length) playTrack(0);
+      else audioInputRef.current?.click();
+      return;
+    }
+    setupAudioGraph(el);
+    if (el.paused) {
+      el.play()
+        .then(() => {
+          setPlaying(true);
+        })
+        .catch(() => {
+          setPlaying(false);
+        });
+    } else {
+      el.pause();
+      setPlaying(false);
+    }
+  };
+
+  const handlePrev = () => {
+    if (!tracks.length) return;
+    playTrack(Math.max(0, current - 1));
+  };
+
+  const handleNext = () => {
+    if (!tracks.length) return;
+    playTrack((current + 1) % tracks.length);
+  };
+
+  const toggleFavorite = (index: number) => {
+    if (index < 0) return;
+    setFavorites((prev) => {
+      const next = new Set(prev);
+      if (next.has(index)) next.delete(index);
+      else next.add(index);
+      return next;
+    });
+  };
+
+  const handleSeek = (val: number) => {
+    const el = audioRef.current;
+    if (el && Number.isFinite(el.duration)) {
+      beatAnalyzerRef.current?.reset();
+      el.currentTime = el.duration * (val / 1000);
+      setCurrentTime(el.currentTime);
+    }
+  };
+
+  const toggleMute = () => {
+    const nextMuted = !muted;
+    setMuted(nextMuted);
+    if (audioRef.current) {
+      audioRef.current.muted = nextMuted;
+    }
+  };
+
+  const handleBackgroundChange = (file: File | undefined) => {
+    if (!file) return;
+    if (bgUrlRef.current) {
+      URL.revokeObjectURL(bgUrlRef.current);
+    }
+    const url = URL.createObjectURL(file);
+    bgUrlRef.current = url;
+    const im = new Image();
+    im.onload = () => {
+      bgImageRef.current = im;
+    };
+    im.src = url;
+    setBgName(file.name);
+  };
+
+  const clearBackground = () => {
+    if (bgUrlRef.current) {
+      URL.revokeObjectURL(bgUrlRef.current);
+      bgUrlRef.current = null;
+    }
+    bgImageRef.current = null;
+    setBgName('Upload background image');
+    if (bgInputRef.current) bgInputRef.current.value = '';
+  };
+
+  const handleCoverChange = (file: File | undefined) => {
+    if (!file) return;
+    if (coverUrlRef.current) {
+      URL.revokeObjectURL(coverUrlRef.current);
+    }
+    const url = URL.createObjectURL(file);
+    coverUrlRef.current = url;
+    const im = new Image();
+    im.onload = () => {
+      coverImageRef.current = im;
+    };
+    im.src = url;
+    setCoverName(file.name);
+  };
+
+  const clearCover = () => {
+    if (coverUrlRef.current) {
+      URL.revokeObjectURL(coverUrlRef.current);
+      coverUrlRef.current = null;
+    }
+    coverImageRef.current = null;
+    setCoverName('Upload artist / cover');
+    if (coverInputRef.current) coverInputRef.current.value = '';
+  };
+
+  const resetSettings = () => {
+    setStyleIndex(0);
+    setActiveCategory('All');
+    setColor(COLOR_THEMES[0].primary);
+    setEnergyVal(80);
+    setBands(64);
+    setDefaultBgId('auto');
+    setArtistFrame('circle');
+    setShowTitle(true);
+    setShowWave(true);
+    setShowProgress(true);
+  };
+
+  const shufflePreset = () => {
+    setActiveViz(null);
+    setActiveVizPresetId(null);
+    setStyleIndex(Math.floor(Math.random() * VISUALIZER_TEMPLATES.length));
+  };
+
+  const applyBuiltinTemplate = (idx: number, navigateToStudio = false) => {
+    setActiveViz(null);
+    setActiveVizPresetId(null);
+    setStyleIndex(idx);
+    if (navigateToStudio) setView('visualizer');
+  };
+
+  const activateVizPackage = (pkg: VizPackage, presetId: string | null = null, navigateToStudio = false) => {
+    compositorRef.current?.registerVizAssets(pkg.assets);
+    setActiveViz(pkg);
+    setActiveVizPresetId(presetId || pkg.id);
+    if (navigateToStudio) setView('visualizer');
+  };
+
+  const handleVizFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    setVizError(null);
+    const loaded: VizPackage[] = [];
+    for (const file of Array.from(fileList)) {
+      if (!/\.(viz|zip)$/i.test(file.name)) {
+        setVizError(`"${file.name}" is not a .viz or .zip Avee project file.`);
+        continue;
+      }
+      try {
+        const buffer = await file.arrayBuffer();
+        const pkg = await parseVizArchive(buffer, file.name);
+        compositorRef.current?.registerVizAssets(pkg.assets);
+        loaded.push(pkg);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setVizError(`Failed to import "${file.name}": ${msg}`);
+      }
+    }
+
+    if (loaded.length) {
+      setImportedVizProjects((prev) => [...loaded, ...prev]);
+      activateVizPackage(loaded[0], loaded[0].id, false);
+    }
+  };
+
+  const loadVizPackPreset = async (preset: StudioPresetSummary, navigateToStudio = false) => {
+    if (!preset.url) return;
+    setVizError(null);
+    setLoadingVizId(preset.id);
+    try {
+      const res = await fetch(preset.url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const buffer = await res.arrayBuffer();
+      const pkg = await parseVizArchive(buffer, `${preset.name}.viz`);
+      activateVizPackage(pkg, preset.id, navigateToStudio);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setVizError(`Failed to load "${preset.name}": ${msg}`);
+    } finally {
+      setLoadingVizId(null);
+    }
+  };
+
+  const toggleVizLayer = (layerId: string) => {
+    setActiveViz((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        layers: prev.layers.map((l) => (l.id === layerId ? { ...l, visible: !l.visible } : l)),
+      };
+    });
+  };
+
+  // Continuous 60fps canvas painting for built-in templates AND imported .viz projects
   useEffect(() => {
-    let raf = 0;
-    let lastUiUpdate = 0;
-    const engine = audioEngineRef.current!;
-    const compositor = compositorRef.current!;
+    let rafId = 0;
 
-    const loop = (now: number) => {
-      const canvas = canvasRef.current;
-      const frame = engine.getRealtimeFrame(now);
-      const st = stateRef.current;
+    const draw = () => {
+      const viz = vizCanvasRef.current;
+      const hero = heroCanvasRef.current;
+      const vg = viz?.getContext('2d');
+      const hg = hero?.getContext('2d');
 
-      if (canvas) {
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          compositor.render(ctx, st.layers, st.audioProviders, frame, {
-            width: canvas.width,
-            height: canvas.height,
-            backgroundColor: st.bgColor,
-            globalIntensity: st.globalIntensity,
-            globalGlow: st.globalGlow,
-            songTitle: st.songTitle,
-            artistName: st.artistName,
-            artworkUrl: st.artworkUrl,
+      const analyser = analyserRef.current;
+      const freqData = new Uint8Array(analyser?.frequencyBinCount || 128);
+      const timeData = new Uint8Array(analyser?.fftSize || 128);
+      const floatWave = new Float32Array(analyser?.fftSize || 128);
+      if (analyser) {
+        analyser.getByteFrequencyData(freqData);
+        analyser.getByteTimeDomainData(timeData);
+        analyser.getFloatTimeDomainData(floatWave);
+      }
+
+      const cfg = renderConfigRef.current;
+      const nowMs = Date.now();
+      const relSec = (nowMs - startClockRef.current) / 1000;
+      const vizPkg = activeVizRef.current;
+      const el = audioRef.current;
+      const livePlaying = Boolean(el && !el.paused);
+
+      const selectedBg =
+        bgImageRef.current ||
+        (cfg.defaultBgId !== 'auto' && cfg.defaultBgId !== 'none'
+          ? getDefaultBackgroundImage(cfg.defaultBgId)
+          : null);
+
+      if (viz && vg) {
+        if (vizPkg && compositorRef.current && beatAnalyzerRef.current) {
+          const timeSec = el && livePlaying ? el.currentTime : relSec;
+          const durSec = el && Number.isFinite(el.duration) ? el.duration : 0;
+          const frame =
+            livePlaying && analyser
+              ? beatAnalyzerRef.current.analyzeRealtime(
+                  freqData,
+                  floatWave,
+                  ctxRef.current?.sampleRate || 44100,
+                  timeSec,
+                  durSec
+                )
+              : createIdleAnalysisFrame(relSec);
+
+          compositorRef.current.render(vg, vizPkg.layers, vizPkg.audioProviders, frame, {
+            width: viz.width,
+            height: viz.height,
+            backgroundColor: '#080a11',
+            backgroundImage: selectedBg,
+            globalIntensity: cfg.energy * 1.25,
+            globalGlow: 1,
+            songTitle: cfg.trackName,
+            artistName: cfg.artistName,
+            artworkUrl: coverUrlRef.current || undefined,
+          });
+        } else {
+          renderVisualizerFrame({
+            ctx: vg,
+            width: viz.width,
+            height: viz.height,
+            templateIndex: cfg.styleIndex,
+            freqData,
+            timeData,
+            theme: cfg.theme,
+            energy: cfg.energy,
+            bands: cfg.bands,
+            bgImage: selectedBg,
+            disableDefaultBg: cfg.defaultBgId === 'none',
+            coverImage: coverImageRef.current,
+            artistFrame: cfg.artistFrame,
+            trackTitle: cfg.trackName,
+            artistName: cfg.artistName,
+            progress: cfg.progress,
+            currentTimeLabel: cfg.currentTimeLabel,
+            totalTimeLabel: cfg.totalTimeLabel,
+            showTitle: cfg.showTitle,
+            showWave: cfg.showWave,
+            showProgress: cfg.showProgress,
+            isPlaying: livePlaying,
+            heroMode: false,
+            nowMs,
           });
         }
       }
 
-      if (frame.beat.isBeat && beatBadgeRef.current) {
-        gsap.fromTo(
-          beatBadgeRef.current,
-          { scale: 1.12 },
-          { scale: 1, duration: 0.22, ease: 'power2.out', overwrite: 'auto' }
-        );
+      if (hero && hg) {
+        renderVisualizerFrame({
+          ctx: hg,
+          width: hero.width,
+          height: hero.height,
+          templateIndex: cfg.styleIndex,
+          freqData,
+          timeData,
+          theme: cfg.theme,
+          energy: cfg.energy,
+          bands: 48,
+          bgImage: selectedBg,
+          disableDefaultBg: cfg.defaultBgId === 'none',
+          coverImage: coverImageRef.current,
+          artistFrame: cfg.artistFrame,
+          trackTitle: cfg.trackName,
+          artistName: cfg.artistName,
+          progress: cfg.progress,
+          currentTimeLabel: cfg.currentTimeLabel,
+          totalTimeLabel: cfg.totalTimeLabel,
+          showTitle: false,
+          showWave: false,
+          showProgress: false,
+          isPlaying: livePlaying,
+          heroMode: true,
+          nowMs,
+        });
       }
 
-      // Throttle React meter re-renders to ~30 Hz for smooth CPU efficiency
-      if (now - lastUiUpdate > 32) {
-        lastUiUpdate = now;
-        setLiveFrame(frame);
-      }
-
-      raf = requestAnimationFrame(loop);
+      rafId = requestAnimationFrame(draw);
     };
 
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
+    draw();
+    return () => {
+      cancelAnimationFrame(rafId);
+    };
   }, []);
 
-  // Update preview canvas pixel size when resolution changes
+  // Lightweight ~24fps animated previews inside the Default Visualizers gallery
   useEffect(() => {
-    const [w, h] = previewResolution.split('x').map(Number);
-    if (canvasRef.current && w && h) {
-      canvasRef.current.width = w;
-      canvasRef.current.height = h;
-    }
-  }, [previewResolution]);
+    if (view !== 'templates') return;
+    let rafId = 0;
+    let lastPaint = 0;
+    const emptyFreq = new Uint8Array(128);
+    const emptyTime = new Uint8Array(128).fill(128);
 
-  const handleAudioFiles = async (files: FileList | null) => {
-    const file = files?.[0];
-    if (!file) return;
-
-    const ext = (file.name.split('.').pop() || '').toLowerCase();
-    if (!file.type.startsWith('audio/') && !['mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac', 'webm', 'opus'].includes(ext)) {
-      showToast(`Unsupported audio format "${file.name}". Please upload MP3, WAV, M4A, OGG, or FLAC.`, true);
-      return;
-    }
-
-    const url = URL.createObjectURL(file);
-    const id = `track-${Date.now()}`;
-    const baseName = file.name.replace(/\.[^.]+$/, '');
-    const nextTrack: TrackItem = {
-      id,
-      title: baseName,
-      artist: 'Local Audio',
-      format: ext.toUpperCase() || 'AUDIO',
-      duration: 0,
-      url,
-      file,
-    };
-
-    setTrack(nextTrack);
-    setSongTitle(baseName);
-    setArtistName(`${nextTrack.format} · Local Track`);
-    await audioEngineRef.current!.loadTrack(url, id);
-    showToast(`Loaded "${baseName}" — press Play to start beat sync.`);
-  };
-
-  const handleTogglePlay = async () => {
-    if (!track) {
-      showToast('Please upload an audio file first.', true);
-      return;
-    }
-    const engine = audioEngineRef.current!;
-    if (engine.audio.paused) {
-      try {
-        await engine.play();
-      } catch {
-        showToast('Could not start playback. Check browser audio format support.', true);
-      }
-    } else {
-      engine.pause();
-    }
-  };
-
-  const handleStop = () => {
-    audioEngineRef.current!.stop();
-    setCurrentTime(0);
-    setIsPlaying(false);
-  };
-
-  const handleRestart = async () => {
-    if (!track) return;
-    audioEngineRef.current!.seek(0);
-    await audioEngineRef.current!.play().catch(() => {});
-  };
-
-  const handleSelectPreset = async (preset: StudioPresetSummary) => {
-    if (preset.kind === 'builtin-studio' && preset.buildLayers) {
-      const built = preset.buildLayers();
-      setLayers(built);
-      setAudioProviders(built.filter((l) => l.audioProvider).map((l) => l.audioProvider!));
-      setActivePresetId(preset.id);
-      setSelectedLayerId(built[0]?.id ?? null);
-      showToast(`Loaded "${preset.name}"`);
-      return;
-    }
-
-    if (preset.kind === 'viz-pack' && preset.url) {
-      try {
-        setLoadingPresetId(preset.id);
-        const resp = await fetch(preset.url);
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const buf = await resp.arrayBuffer();
-        const pkg = await parseVizArchive(buf, `${preset.name}.viz`);
-        compositorRef.current!.registerVizAssets(pkg.assets);
-        setLayers(pkg.layers);
-        setAudioProviders(pkg.audioProviders);
-        setActivePresetId(preset.id);
-        setSelectedLayerId(pkg.layers[0]?.id ?? null);
-        showToast(`Loaded AVEE template "${preset.name}" (${pkg.layers.length} top layers)`);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Failed to load preset';
-        showToast(`Could not load "${preset.name}": ${msg}`, true);
-      } finally {
-        setLoadingPresetId(null);
-      }
-    }
-  };
-
-  const handleUploadAnimation = async (files: FileList) => {
-    for (const file of Array.from(files)) {
-      try {
-        const result = await loadAnimationFile(file);
-        if (result.asset.kind === 'viz' && result.asset.vizPackage) {
-          const pkg = result.asset.vizPackage;
-          compositorRef.current!.registerVizAssets(pkg.assets);
-          setUploadedAssets((prev) => [result.asset, ...prev]);
-          setLayers(pkg.layers);
-          setAudioProviders(pkg.audioProviders);
-          setActivePresetId(result.asset.id);
-          setSelectedLayerId(pkg.layers[0]?.id ?? null);
-          showToast(`Imported .viz "${pkg.name}" (${pkg.compositionsCount} compositions)`);
-        } else if (result.layer) {
-          if (result.imageUrl) {
-            compositorRef.current!.registerAssetUrl(result.asset.id, result.imageUrl);
-          }
-          if (result.videoEl) {
-            compositorRef.current!.registerVideoElement(result.asset.id, result.videoEl);
-          }
-          setUploadedAssets((prev) => [result.asset, ...prev]);
-          setLayers((prev) => [result.layer!, ...prev]);
-          setSelectedLayerId(result.layer.id);
-          showToast(`Added beat-reactive "${result.asset.name}" layer!`);
+    const tick = (ts: number) => {
+      if (ts - lastPaint >= 42) {
+        lastPaint = ts;
+        const analyser = analyserRef.current;
+        const cfg = renderConfigRef.current;
+        const el = audioRef.current;
+        const livePlaying = Boolean(el && !el.paused);
+        const freq = analyser && livePlaying ? new Uint8Array(analyser.frequencyBinCount) : emptyFreq;
+        const time = analyser && livePlaying ? new Uint8Array(analyser.fftSize) : emptyTime;
+        if (analyser && livePlaying) {
+          analyser.getByteFrequencyData(freq);
+          analyser.getByteTimeDomainData(time);
         }
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : `Failed to load ${file.name}`, true);
+
+        const nowMs = Date.now();
+        VISUALIZER_TEMPLATES.forEach((tpl, idx) => {
+          const canvas = previewCanvasRefs.current[tpl.id];
+          const ctx = canvas?.getContext('2d');
+          if (!canvas || !ctx) return;
+          const cardTheme = COLOR_THEMES[idx % COLOR_THEMES.length];
+          renderVisualizerFrame({
+            ctx,
+            width: canvas.width,
+            height: canvas.height,
+            templateIndex: idx,
+            freqData: freq,
+            timeData: time,
+            theme: cardTheme,
+            energy: 0.9,
+            bands: 40,
+            bgImage: null,
+            disableDefaultBg: false,
+            coverImage: coverImageRef.current,
+            artistFrame: cfg.artistFrame,
+            trackTitle: tpl.name,
+            artistName: tpl.category,
+            progress: 0.5,
+            currentTimeLabel: '00:00',
+            totalTimeLabel: '00:00',
+            showTitle: false,
+            showWave: false,
+            showProgress: false,
+            isPlaying: livePlaying,
+            heroMode: true,
+            nowMs,
+          });
+        });
       }
-    }
-  };
-
-  const handleActivateAsset = (asset: UploadedAnimationAsset) => {
-    if (asset.kind === 'viz' && asset.vizPackage) {
-      compositorRef.current!.registerVizAssets(asset.vizPackage.assets);
-      setLayers(asset.vizPackage.layers);
-      setAudioProviders(asset.vizPackage.audioProviders);
-      setActivePresetId(asset.id);
-      setSelectedLayerId(asset.vizPackage.layers[0]?.id ?? null);
-      showToast(`Activated "${asset.name}"`);
-    } else if (asset.layerId) {
-      setSelectedLayerId(asset.layerId);
-      showToast(`Selected "${asset.name}" in Layer Inspector`);
-    }
-  };
-
-  const handleAddLayer = (type: LayerNode['type']) => {
-    const id = `custom-${Date.now()}`;
-    const node: LayerNode = {
-      id,
-      type,
-      name: `${type} ${layers.length + 1}`,
-      visible: true,
-      blendMode: type === 'Bars' || type === 'Particles' ? 'Add' : 'Alpha',
-      positionX: 0.5,
-      positionY: 0.5,
-      scaleX: type === 'Bars' ? 0.36 : 0.8,
-      scaleY: type === 'Bars' ? 0.36 : 0.8,
-      rotation: 0,
-      opacity: 1,
-      glow: 24,
-      bindings: [{ id: `${id}-b`, source: 'beatIntensity', target: 'scale', amount: 0.2 }],
-      ...(type === 'Bars'
-        ? {
-            bars: {
-              shapePath: 'Circle',
-              segmentStyle: 'RoundBars',
-              radius: 1,
-              gap: 0,
-              colorFrom: '#00d5ff',
-              colorTo: '#a855f7',
-              heightScale: 1.25,
-              minHeightScale: 0.02,
-              maxHeightScale: 1,
-              barHeightMultiplier: 1,
-              mirror: false,
-              flipEveryOther: false,
-              audioProviderIndex: 0,
-              softness: 0,
-            },
-          }
-        : {}),
-      ...(type === 'Waveform'
-        ? {
-            bars: {
-              shapePath: 'HorizontalLine',
-              segmentStyle: 'Line',
-              radius: 1,
-              gap: 0,
-              colorFrom: '#38bdf8',
-              colorTo: '#34d399',
-              heightScale: 1.1,
-              minHeightScale: 0.01,
-              maxHeightScale: 1,
-              barHeightMultiplier: 1,
-              mirror: false,
-              flipEveryOther: false,
-              audioProviderIndex: 0,
-              softness: 0,
-            },
-          }
-        : {}),
-      ...(type === 'Particles'
-        ? {
-            particles: {
-              count: 110,
-              particleScale: 2,
-              spawnTime: 0.02,
-              color: '#38bdf8',
-              internalRes: 'internalres:particle_circle_blur4',
-              mirrorX: false,
-              speed: 1,
-            },
-          }
-        : {}),
-      ...(type === 'Text' ? { text: { text: '{title}', color: '#ffffff', fontSize: 32 } } : {}),
-      ...(type === 'RgbSplitEffect' || type === 'MirrorEffect' || type === 'MotionBlurEffect'
-        ? { effect: { strength: 0.45, splitAmount: 8, mirrorMode: 'Horizontal' } }
-        : {}),
+      rafId = requestAnimationFrame(tick);
     };
-    setLayers((prev) => [...prev, node]);
-    setSelectedLayerId(id);
-  };
 
-  const handleStartExport = async (settings: ExportSettings) => {
-    if (!track || !canvasRef.current) {
-      showToast('Upload an audio track before exporting video.', true);
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(rafId);
+    };
+  }, [view]);
+
+  // Cleanup object URLs & audio on unmount
+  useEffect(() => {
+    return () => {
+      if (audioRef.current) {
+        audioRef.current.pause();
+      }
+      if (bgUrlRef.current) {
+        URL.revokeObjectURL(bgUrlRef.current);
+      }
+      if (coverUrlRef.current) {
+        URL.revokeObjectURL(coverUrlRef.current);
+      }
+      tracksRef.current.forEach((t) => URL.revokeObjectURL(t.url));
+      importedVizRef.current.forEach((pkg) => {
+        Object.values(pkg.assets).forEach((asset) => URL.revokeObjectURL(asset.url));
+      });
+    };
+  }, []);
+
+  const exportVideo = async () => {
+    const el = audioRef.current;
+    const canvas = vizCanvasRef.current;
+    if (!el || !canvas) {
+      alert('Please import and play a track before exporting.');
       return;
     }
-    const ctrl = new AbortController();
-    exportAbortRef.current = ctrl;
-    audioEngineRef.current!.pause();
 
+    setExporting(true);
     try {
-      const result = await exportVisualizationVideo({
-        track,
-        audioEngine: audioEngineRef.current!,
-        compositor: compositorRef.current!,
-        layers,
-        audioProviders,
-        renderOpts: {
-          backgroundColor: bgColor,
-          globalIntensity,
-          globalGlow,
-          songTitle,
-          artistName,
-          artworkUrl,
-        },
-        settings,
-        beatSensitivity: sensitivity,
-        liveCanvas: canvasRef.current,
-        signal: ctrl.signal,
-        onProgress: setExportProgress,
+      setupAudioGraph(el);
+      beatAnalyzerRef.current?.reset();
+      if (ctxRef.current?.state === 'suspended') {
+        await ctxRef.current.resume();
+      }
+      el.currentTime = 0;
+      const stream = canvas.captureStream(30);
+      if (mediaDestRef.current) {
+        mediaDestRef.current.stream.getAudioTracks().forEach((t) => stream.addTrack(t));
+      }
+
+      const mime = MediaRecorder.isTypeSupported('video/webm;codecs=vp9,opus')
+        ? 'video/webm;codecs=vp9,opus'
+        : 'video/webm';
+      const rec = new MediaRecorder(stream, {
+        mimeType: mime,
+        videoBitsPerSecond: 9_000_000,
       });
 
-      const url = URL.createObjectURL(result.blob);
-      const a = document.createElement('a');
-      a.href = url;
-      const safeName = settings.fileName.replace(/[^a-z0-9-_ ]/gi, '').trim().replace(/\s+/g, '_');
-      a.download = `${safeName || 'visualizer'}.${result.extension}`;
-      a.click();
-      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
-      showToast(`Export ready (${result.extension.toUpperCase()})!`);
+      const chunks: BlobPart[] = [];
+      rec.ondataavailable = (e) => {
+        if (e.data.size) chunks.push(e.data);
+      };
+
+      rec.onstop = async () => {
+        const blob = new Blob(chunks, { type: 'video/webm' });
+        try {
+          if (window.musicoDesktop) {
+            const result = await window.musicoDesktop.exportMp4(
+              await blob.arrayBuffer(),
+              canvas.width,
+              canvas.height
+            );
+            if (result.error) throw new Error(result.error);
+            if (!result.canceled) alert('MP4 exported:\n' + result.filePath);
+          } else {
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = 'musico-visualizer.webm';
+            a.click();
+            URL.revokeObjectURL(url);
+            alert('Video downloaded as WebM. For MP4, open the Windows desktop version.');
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          alert('Export failed: ' + msg);
+        } finally {
+          setExporting(false);
+        }
+      };
+
+      rec.start();
+      await el.play();
+      setPlaying(true);
+
+      const previousOnEnded = el.onended;
+      el.onended = () => {
+        if (rec.state !== 'inactive') rec.stop();
+        setPlaying(false);
+        el.onended = previousOnEnded;
+      };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Export failed';
-      setExportProgress({ phase: 'error', progress: 0, message: msg });
-      showToast(msg, true);
-    } finally {
-      exportAbortRef.current = null;
+      const msg = err instanceof Error ? err.message : String(err);
+      alert('Could not export: ' + msg);
+      setExporting(false);
     }
   };
 
-  const [prevW, prevH] = previewResolution.split('x').map(Number);
-  const aspectRatio = prevW && prevH ? `${prevW} / ${prevH}` : '16 / 9';
+  const createPlaylist = () => {
+    const name = prompt('Playlist name');
+    if (name?.trim()) {
+      setPlaylists((prev) => [...prev, { name: name.trim(), tracks: [] }]);
+    }
+  };
+
+  const filteredTracks = useMemo(() => {
+    const q = search.toLowerCase();
+    return tracks.map((t, i) => ({ t, i })).filter((x) => x.t.name.toLowerCase().includes(q));
+  }, [tracks, search]);
+
+  const recentHomeIndices = useMemo(() => recent.slice(-4).reverse(), [recent]);
+  const recentFullIndices = useMemo(() => recent.slice().reverse(), [recent]);
+  const favoriteIndices = useMemo(() => Array.from(favorites), [favorites]);
+
+  const visibleTemplates = useMemo(() => {
+    return VISUALIZER_TEMPLATES.map((tpl, idx) => ({ tpl, idx })).filter(
+      ({ tpl }) => activeCategory === 'All' || tpl.category === activeCategory
+    );
+  }, [activeCategory]);
+
+  const defaultGalleryTemplates = useMemo(() => {
+    return VISUALIZER_TEMPLATES.map((tpl, idx) => ({ tpl, idx })).filter(
+      ({ tpl }) => defaultGalleryCategory === 'All' || tpl.category === defaultGalleryCategory
+    );
+  }, [defaultGalleryCategory]);
+
+  const seekValue = totalTime > 0 ? Math.min(1000, Math.max(0, (currentTime / totalTime) * 1000)) : 0;
+  const activeTrack = current >= 0 ? tracks[current] : undefined;
+
+  const renderTrackRow = (t: LocalTrack | undefined, i: number, keyPrefix: string) => {
+    if (!t) return null;
+    return (
+      <div className="track-row" key={`${keyPrefix}-${i}`}>
+        <div className="track-main">
+          <div className="cover">♫</div>
+          <div>
+            <b>{t.name}</b>
+            <small>Local audio file</small>
+          </div>
+        </div>
+        <span>{t.format}</span>
+        <span>{fmt(t.duration)}</span>
+        <span>Local</span>
+        <div className="row-actions">
+          <button onClick={() => playTrack(i)}>▶ Play</button>
+          <button onClick={() => toggleFavorite(i)}>{favorites.has(i) ? '♥' : '♡'}</button>
+        </div>
+      </div>
+    );
+  };
 
   return (
-    <div style={{ maxWidth: 1560, margin: '0 auto', padding: '16px 20px 36px' }}>
-      {/* Header */}
-      <header
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 12,
-          marginBottom: 16,
-          flexWrap: 'wrap',
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-          <div
-            ref={beatBadgeRef}
-            style={{
-              width: 42,
-              height: 42,
-              borderRadius: 12,
-              background: 'linear-gradient(135deg, #00d5ff, #4f46e5)',
-              display: 'grid',
-              placeItems: 'center',
-              fontWeight: 900,
-              color: '#04131f',
-              boxShadow: '0 0 28px rgba(0, 213, 255, 0.35)',
-            }}
-          >
-            BS
+    <div className="shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="logo">
+            M<span>♪</span>
           </div>
           <div>
-            <div style={{ fontWeight: 700, fontSize: 15, letterSpacing: '0.08em' }}>
-              BEATSYNC VISUALIZER STUDIO
-            </div>
-            <div style={{ fontSize: 11, color: '#8b9bb4' }}>
-              Avee-Inspired Beat Engine · Lottie / SVG / VIZ Sync · Client-Side MP4 Export
-            </div>
+            <b>MUSICO</b>
+            <small>STUDIO</small>
           </div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <button className="btn" onClick={() => audioInputRef.current?.click()}>
-            <Upload size={14} /> Upload Audio
-          </button>
-          <button
-            className="btn"
-            onClick={() => {
-              const el = previewBoxRef.current;
-              if (!document.fullscreenElement) el?.requestFullscreen?.();
-              else document.exitFullscreen?.();
+        <div className="nav-label">WORKSPACE</div>
+        <button
+          className={`nav${view === 'home' ? ' active' : ''}`}
+          onClick={() => setView('home')}
+        >
+          <i>⌂</i> Overview
+        </button>
+        <button
+          className={`nav${view === 'library' ? ' active' : ''}`}
+          onClick={() => setView('library')}
+        >
+          <i>♫</i> Music Library
+        </button>
+        <button
+          className={`nav${view === 'visualizer' ? ' active' : ''}`}
+          onClick={() => setView('visualizer')}
+        >
+          <i>◉</i> Visualizer Studio
+        </button>
+        <button
+          className={`nav${view === 'templates' ? ' active' : ''}`}
+          onClick={() => setView('templates')}
+        >
+          <i>✦</i> Default Visualizers
+        </button>
+        <button
+          className={`nav${view === 'playlists' ? ' active' : ''}`}
+          onClick={() => setView('playlists')}
+        >
+          <i>▤</i> Playlists
+        </button>
+
+        <div className="nav-label collection-label">YOUR COLLECTION</div>
+        <button
+          className={`nav${view === 'recent' ? ' active' : ''}`}
+          onClick={() => setView('recent')}
+        >
+          <i>◷</i> Recently Played
+        </button>
+        <button
+          className={`nav${view === 'favorites' ? ' active' : ''}`}
+          onClick={() => setView('favorites')}
+        >
+          <i>♡</i> Favorites
+        </button>
+
+        <div className="sidebar-bottom">
+          <div className="upgrade">
+            <div className="spark">✦</div>
+            <b>Make it visual.</b>
+            <p>Turn your sound into something unforgettable.</p>
+            <button id="openStudio" onClick={() => setView('visualizer')}>
+              Open Studio <span>↗</span>
+            </button>
+          </div>
+          <div className="profile">
+            <div className="avatar">M</div>
+            <div>
+              <b>Local Studio</b>
+              <small>Offline workspace</small>
+            </div>
+            <span className="online" />
+          </div>
+        </div>
+      </aside>
+
+      <main className="main">
+        <header className="topbar">
+          <div className="crumb">
+            Workspace <span>/</span> <b id="crumbName">{getCrumbLabel(view)}</b>
+          </div>
+          <div className="topright">
+            <div className="local-badge">
+              <i /> LOCAL LIBRARY
+            </div>
+            <button className="iconbtn" title="Settings" onClick={() => setView('visualizer')}>
+              ⚙
+            </button>
+            <button className="avatar small">M</button>
+          </div>
+        </header>
+
+        {/* Overview */}
+        <section className={`page${view === 'home' ? '' : ' hidden'}`} id="homeView">
+          <div className="welcome">
+            <div>
+              <div className="overline">YOUR PERSONAL AUDIO SPACE</div>
+              <h1>
+                Sound, in its <em>best form.</em>
+              </h1>
+              <p>Play your music. Shape your visuals. Create something memorable.</p>
+            </div>
+            <button
+              className="button primary"
+              id="addMusicTop"
+              onClick={() => audioInputRef.current?.click()}
+            >
+              ＋ Add music
+            </button>
+          </div>
+
+          <div className="hero-grid">
+            <div className="hero-card">
+              <div className="hero-copy">
+                <div className="pill">
+                  <i /> VISUALIZER STUDIO
+                </div>
+                <h2>
+                  Give your music
+                  <br /> a visual identity.
+                </h2>
+                <p>
+                  Explore reactive visual styles, tune every detail and export videos ready to
+                  share.
+                </p>
+                <button
+                  className="button light"
+                  id="heroCreate"
+                  onClick={() => setView('visualizer')}
+                >
+                  Create a visualizer <span>→</span>
+                </button>
+              </div>
+              <div className="hero-art">
+                <canvas ref={heroCanvasRef} id="heroCanvas" width={560} height={320} />
+                <div className="art-ring r1" />
+                <div className="art-ring r2" />
+              </div>
+            </div>
+
+            <div className="stat-card">
+              <div className="stat-icon">♫</div>
+              <span>YOUR LIBRARY</span>
+              <strong id="songCount">{tracks.length}</strong>
+              <small>Tracks added locally</small>
+              <div className="stat-wave">▂ ▅ ▃ ▇ ▄ ▆ ▂ ▅ ▃</div>
+            </div>
+          </div>
+
+          <div className="section-title">
+            <div>
+              <span className="overline">QUICK ACCESS</span>
+              <h3>Your music space</h3>
+            </div>
+            <button className="text-button" onClick={() => setView('library')}>
+              View library →
+            </button>
+          </div>
+
+          <div className="quick-grid">
+            <button className="quick-card" onClick={() => setView('library')}>
+              <span className="quick-icon purple">♫</span>
+              <b>All tracks</b>
+              <small>Browse your local music</small>
+            </button>
+            <button className="quick-card" onClick={() => setView('visualizer')}>
+              <span className="quick-icon cyan">◉</span>
+              <b>Visualizer editor</b>
+              <small>Build your own look</small>
+            </button>
+            <button className="quick-card" onClick={() => setView('templates')}>
+              <span className="quick-icon orange">✦</span>
+              <b>Default visualizers</b>
+              <small>Animated templates & .VIZ</small>
+            </button>
+            <button
+              className="quick-card"
+              id="quickUpload"
+              onClick={() => audioInputRef.current?.click()}
+            >
+              <span className="quick-icon pink">＋</span>
+              <b>Import music</b>
+              <small>Add audio from your device</small>
+            </button>
+          </div>
+
+          <div className="section-title">
+            <div>
+              <span className="overline">JUST ADDED</span>
+              <h3>Recently imported</h3>
+            </div>
+          </div>
+          <div id="recentList" className="track-list">
+            {recentHomeIndices.length ? (
+              recentHomeIndices.map((idx, pos) => renderTrackRow(tracks[idx], idx, `home-${pos}`))
+            ) : (
+              <div className="empty-list">
+                <div className="empty-icon">♫</div>
+                <b>Your library is waiting</b>
+                <p>Import MP3, WAV, M4A or other audio files to get started.</p>
+                <button
+                  className="button secondary"
+                  id="emptyImport"
+                  onClick={() => audioInputRef.current?.click()}
+                >
+                  Import music
+                </button>
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* Music Library */}
+        <section className={`page${view === 'library' ? '' : ' hidden'}`} id="libraryView">
+          <div className="page-heading">
+            <div>
+              <div className="overline">YOUR COLLECTION</div>
+              <h1>Music library</h1>
+              <p>All your audio, together in one place.</p>
+            </div>
+            <button
+              className="button primary"
+              id="libraryImport"
+              onClick={() => audioInputRef.current?.click()}
+            >
+              ＋ Import tracks
+            </button>
+          </div>
+
+          <div className="toolbar">
+            <div className="search">
+              ⌕{' '}
+              <input
+                id="searchInput"
+                placeholder="Search tracks or artists..."
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+            </div>
+            <span id="libraryCount">{tracks.length} tracks</span>
+          </div>
+
+          <div className="table-head">
+            <span>TRACK</span>
+            <span>FORMAT</span>
+            <span>DURATION</span>
+            <span>ADDED</span>
+            <span />
+          </div>
+
+          <div id="libraryList" className="track-list">
+            {filteredTracks.length ? (
+              filteredTracks.map((x) => renderTrackRow(x.t, x.i, 'lib'))
+            ) : (
+              <div className="empty-list">
+                <div className="empty-icon">♫</div>
+                <b>{tracks.length ? 'No matching tracks' : 'No tracks yet'}</b>
+                <p>Import audio files from your computer.</p>
+                <button
+                  className="button secondary"
+                  id="libraryEmptyImport"
+                  onClick={() => audioInputRef.current?.click()}
+                >
+                  Import music
+                </button>
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* Visualizer Studio */}
+        <section className={`page${view === 'visualizer' ? '' : ' hidden'}`} id="visualizerView">
+          <div className="page-heading">
+            <div>
+              <div className="overline">CREATE · CUSTOMIZE · EXPORT</div>
+              <h1>Visualizer studio</h1>
+              <p>Shape the energy of your track into a moving visual.</p>
+            </div>
+            <button
+              className="button primary"
+              id="exportBtn"
+              disabled={exporting}
+              onClick={() => void exportVideo()}
+            >
+              {exporting ? 'Preparing…' : 'Export video ↗'}
+            </button>
+          </div>
+
+          <div className="studio-layout">
+            <div className="editor-main">
+              <div className="canvas-stage">
+                <div
+                  className="canvas-frame"
+                  style={{
+                    aspectRatio: `${canvasWidth} / ${canvasHeight}`,
+                    width: canvasWidth < canvasHeight ? 'auto' : '100%',
+                    height: canvasWidth < canvasHeight ? '520px' : 'auto',
+                  }}
+                >
+                  <canvas
+                    ref={vizCanvasRef}
+                    id="vizCanvas"
+                    width={canvasWidth}
+                    height={canvasHeight}
+                  />
+                  <div className="canvas-top">
+                    <span className="live">
+                      <i /> LIVE PREVIEW
+                    </span>
+                    <span id="canvasResolution">{resolutionLabel}</span>
+                  </div>
+                  <div className="canvas-bottom">
+                    <span id="vizTrackName">
+                      {(customTitle.trim() || activeTrack?.name || 'ADD A TRACK TO BEGIN').toUpperCase()}
+                    </span>
+                    <span id="vizClock">{fmt(currentTime)}</span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="playerbar">
+                <button id="playerPlay" className="play-circle" onClick={togglePlay}>
+                  {playing ? 'Ⅱ' : '▶'}
+                </button>
+                <div className="nowplaying">
+                  <b id="nowTitle">{activeTrack ? activeTrack.name : 'Nothing playing'}</b>
+                  <small id="nowArtist">
+                    {activeTrack ? `${activeTrack.format} · Local file` : 'Import audio to start'}
+                  </small>
+                </div>
+                <span className="time" id="currentTime">
+                  {fmt(currentTime)}
+                </span>
+                <input
+                  id="seek"
+                  type="range"
+                  min={0}
+                  max={1000}
+                  value={seekValue}
+                  onChange={(e) => handleSeek(Number(e.target.value))}
+                />
+                <span className="time" id="totalTime">
+                  {fmt(totalTime)}
+                </span>
+                <button
+                  className="iconbtn"
+                  id="volumeBtn"
+                  style={{ opacity: muted ? 0.4 : 1 }}
+                  onClick={toggleMute}
+                >
+                  ◖))
+                </button>
+              </div>
+
+              <div className="preset-head">
+                <div>
+                  <span className="overline">VISUALIZATION TEMPLATES & .VIZ</span>
+                  <h3>Choose your atmosphere</h3>
+                </div>
+                <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+                  <button
+                    className="text-button"
+                    onClick={() => setView('templates')}
+                  >
+                    Animated Gallery & .VIZ →
+                  </button>
+                  <button className="text-button" id="randomPreset" onClick={shufflePreset}>
+                    Shuffle ↝
+                  </button>
+                </div>
+              </div>
+
+              {/* Direct .VIZ Project Import Bar inside Studio */}
+              <div
+                className={`viz-import-box${vizDragging ? ' dragging' : ''}`}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setVizDragging(true);
+                }}
+                onDragLeave={() => setVizDragging(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setVizDragging(false);
+                  void handleVizFiles(e.dataTransfer.files);
+                }}
+              >
+                <div className="viz-import-copy">
+                  <div className="viz-import-icon">✦</div>
+                  <div>
+                    <b>Import .VIZ Project (Background + Layers + Effects)</b>
+                    <small>
+                      Drop an Avee <code>.viz</code> or <code>.zip</code> project to import its
+                      embedded background, artwork, bars, particles & shaders directly.
+                    </small>
+                  </div>
+                </div>
+                <div className="viz-import-actions">
+                  <button
+                    className="button primary"
+                    type="button"
+                    onClick={() => vizInputRef.current?.click()}
+                  >
+                    ＋ Import .VIZ Project
+                  </button>
+                </div>
+              </div>
+
+              {vizError && (
+                <div className="active-viz-banner" style={{ borderColor: '#ef4444' }}>
+                  <div>
+                    <b style={{ color: '#fca5a5' }}>{vizError}</b>
+                  </div>
+                  <button className="clear-mini" style={{ marginTop: 0 }} onClick={() => setVizError(null)}>
+                    Dismiss
+                  </button>
+                </div>
+              )}
+
+              {activeViz && (
+                <div className="active-viz-banner">
+                  <div>
+                    <b>Active .VIZ Project: {activeViz.name}</b>
+                    <small>
+                      {activeViz.compositionsCount} compositions ·{' '}
+                      {Object.keys(activeViz.assets).length} embedded assets (backgrounds/textures) ·{' '}
+                      {activeViz.audioProviders.length} audio providers
+                    </small>
+                    <div className="viz-layer-chips">
+                      {activeViz.layers.slice(0, 10).map((layer) => (
+                        <button
+                          key={layer.id}
+                          type="button"
+                          className={`viz-layer-chip${layer.visible ? ' on' : ''}`}
+                          onClick={() => toggleVizLayer(layer.id)}
+                          title="Toggle layer visibility"
+                        >
+                          {layer.visible ? '●' : '○'} {layer.name}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <button
+                    className="button secondary"
+                    type="button"
+                    onClick={() => applyBuiltinTemplate(styleIndex, false)}
+                  >
+                    Use Built-in Template
+                  </button>
+                </div>
+              )}
+
+              <div className="category-tabs">
+                {TEMPLATE_CATEGORIES.map((cat) => (
+                  <button
+                    key={cat}
+                    className={`cat-pill${activeCategory === cat ? ' active' : ''}`}
+                    onClick={() => setActiveCategory(cat)}
+                  >
+                    {cat}
+                  </button>
+                ))}
+              </div>
+
+              <div id="presetGrid" className="preset-grid">
+                {visibleTemplates.map(({ tpl, idx }) => (
+                  <button
+                    key={tpl.id}
+                    className={`preset${!activeViz && styleIndex === idx ? ' active' : ''}`}
+                    onClick={() => applyBuiltinTemplate(idx, false)}
+                  >
+                    <div className="preset-art" style={{ background: tpl.accentGradient }}>
+                      <span>{tpl.glyph}</span>
+                      <span className="preset-badge">{tpl.badge}</span>
+                    </div>
+                    <b>{tpl.name}</b>
+                    <small>{tpl.category}</small>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <aside className="inspector">
+              <div className="inspector-head">
+                <div>
+                  <span className="overline">APPEARANCE</span>
+                  <h3>Customize</h3>
+                </div>
+                <button className="iconbtn" id="resetSettings" onClick={resetSettings}>
+                  ↺
+                </button>
+              </div>
+
+              <div className="field">
+                <label>COLOR PALETTE</label>
+                <div className="palette" id="palette">
+                  {PALETTE_COLORS.map((hex) => (
+                    <button
+                      key={hex}
+                      className={`color${color === hex ? ' active' : ''}`}
+                      style={{ '--c': hex } as React.CSSProperties}
+                      onClick={() => setColor(hex)}
+                    />
+                  ))}
+                </div>
+              </div>
+
+              <div className="field">
+                <div className="field-row">
+                  <label>ENERGY</label>
+                  <b id="energyVal">{energyVal}%</b>
+                </div>
+                <input
+                  id="energy"
+                  type="range"
+                  min={10}
+                  max={160}
+                  value={energyVal}
+                  onChange={(e) => setEnergyVal(Number(e.target.value))}
+                />
+              </div>
+
+              <div className="field">
+                <div className="field-row">
+                  <label>FREQUENCY BANDS</label>
+                  <b id="bandsVal">{bands}</b>
+                </div>
+                <input
+                  id="bands"
+                  type="range"
+                  min={16}
+                  max={128}
+                  step={8}
+                  value={bands}
+                  onChange={(e) => setBands(Number(e.target.value))}
+                />
+              </div>
+
+              <div className="field">
+                <label>ARTIST PHOTO FRAME</label>
+                <select
+                  value={artistFrame}
+                  onChange={(e) => setArtistFrame(e.target.value as ArtistFrameStyle)}
+                >
+                  {ARTIST_FRAME_STYLES.map((st) => (
+                    <option key={st.id} value={st.id}>
+                      {st.label}
+                    </option>
+                  ))}
+                </select>
+                <div className="upload-row">
+                  <label className="upload-bg" htmlFor="coverInput">
+                    ◉ <span id="coverName">{coverName}</span>
+                    <b>Browse</b>
+                  </label>
+                  {coverName !== 'Upload artist / cover' && (
+                    <button className="clear-mini" type="button" onClick={clearCover} title="Remove artist photo">
+                      ✕
+                    </button>
+                  )}
+                </div>
+                <input
+                  ref={coverInputRef}
+                  id="coverInput"
+                  type="file"
+                  accept="image/*"
+                  hidden
+                  onChange={(e) => handleCoverChange(e.target.files?.[0])}
+                />
+              </div>
+
+              <div className="field">
+                <label>TRACK TITLE & ARTIST</label>
+                <input
+                  type="text"
+                  placeholder={activeTrack?.name || 'Track title...'}
+                  value={customTitle}
+                  onChange={(e) => setCustomTitle(e.target.value)}
+                />
+                <input
+                  type="text"
+                  placeholder="Artist / Subtitle..."
+                  value={customArtist}
+                  onChange={(e) => setCustomArtist(e.target.value)}
+                />
+              </div>
+
+              <div className="field">
+                <label>DEFAULT BACKGROUND PHOTO</label>
+                <select
+                  value={defaultBgId}
+                  onChange={(e) => setDefaultBgId(e.target.value)}
+                >
+                  <option value="auto">Auto (Template Default Photo)</option>
+                  {DEFAULT_BACKGROUNDS.map((bg) => (
+                    <option key={bg.id} value={bg.id}>
+                      {bg.name}
+                    </option>
+                  ))}
+                  <option value="none">None (Theme Gradient)</option>
+                </select>
+                <div className="upload-row">
+                  <label className="upload-bg" htmlFor="bgInput">
+                    ▧ <span id="bgName">{bgName}</span>
+                    <b>Browse</b>
+                  </label>
+                  {bgName !== 'Upload background image' && (
+                    <button className="clear-mini" type="button" onClick={clearBackground} title="Remove background">
+                      ✕
+                    </button>
+                  )}
+                </div>
+                <input
+                  ref={bgInputRef}
+                  id="bgInput"
+                  type="file"
+                  accept="image/*"
+                  hidden
+                  onChange={(e) => handleBackgroundChange(e.target.files?.[0])}
+                />
+              </div>
+
+              <div className="field">
+                <label>CANVAS FORMAT</label>
+                <select
+                  id="format"
+                  value={format}
+                  onChange={(e) => setFormat(e.target.value)}
+                >
+                  <option value="1280x720">Landscape · 16:9</option>
+                  <option value="1920x1080">Full HD · 16:9</option>
+                  <option value="1080x1080">Square · 1:1</option>
+                  <option value="1080x1920">Portrait · 9:16</option>
+                </select>
+              </div>
+
+              <div className="field">
+                <label>OVERLAY</label>
+                <label className="checkline">
+                  <input
+                    id="showTitle"
+                    type="checkbox"
+                    checked={showTitle}
+                    onChange={(e) => setShowTitle(e.target.checked)}
+                  />{' '}
+                  Show track title
+                </label>
+                <label className="checkline">
+                  <input
+                    id="showWave"
+                    type="checkbox"
+                    checked={showWave}
+                    onChange={(e) => setShowWave(e.target.checked)}
+                  />{' '}
+                  Show waveform accent
+                </label>
+                <label className="checkline">
+                  <input
+                    id="showProgress"
+                    type="checkbox"
+                    checked={showProgress}
+                    onChange={(e) => setShowProgress(e.target.checked)}
+                  />{' '}
+                  Show progress bar
+                </label>
+              </div>
+
+              <div className="inspector-note">
+                <b>✦ Creative note</b>
+                <p>
+                  Your changes update the live canvas instantly. Export captures the audio and
+                  animation together.
+                </p>
+              </div>
+            </aside>
+          </div>
+        </section>
+
+        {/* Default Visualizers & VIZ Import */}
+        <section className={`page${view === 'templates' ? '' : ' hidden'}`} id="templatesView">
+          <div className="page-heading">
+            <div>
+              <div className="overline">ANIMATED TEMPLATES & .VIZ PROJECTS</div>
+              <h1>Default visualizers</h1>
+              <p>
+                Preview animated visualizer templates with backgrounds, or import a complete{' '}
+                <code>.viz</code> project for your music.
+              </p>
+            </div>
+            <button
+              className="button primary"
+              type="button"
+              onClick={() => vizInputRef.current?.click()}
+            >
+              ＋ Import .VIZ Project
+            </button>
+          </div>
+
+          {/* Dedicated VIZ Project Import Section */}
+          <div
+            className={`viz-import-box${vizDragging ? ' dragging' : ''}`}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setVizDragging(true);
+            }}
+            onDragLeave={() => setVizDragging(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setVizDragging(false);
+              void handleVizFiles(e.dataTransfer.files);
             }}
           >
-            <Maximize2 size={14} /> Fullscreen
-          </button>
+            <div className="viz-import-copy">
+              <div className="viz-import-icon">✦</div>
+              <div>
+                <b>Import .VIZ Project Package</b>
+                <small>
+                  Drag & drop <code>.viz</code> / <code>.zip</code> files to load embedded
+                  backgrounds, logos, particle textures, and beat-reactive layers automatically.
+                </small>
+              </div>
+            </div>
+            <div className="viz-import-actions">
+              <button
+                className="button secondary"
+                type="button"
+                onClick={() => vizInputRef.current?.click()}
+              >
+                Browse .viz / .zip
+              </button>
+              <button
+                className="button primary"
+                type="button"
+                onClick={() => setView('visualizer')}
+              >
+                Open Studio ↗
+              </button>
+            </div>
+          </div>
+
+          {vizError && (
+            <div className="active-viz-banner" style={{ borderColor: '#ef4444' }}>
+              <div>
+                <b style={{ color: '#fca5a5' }}>{vizError}</b>
+              </div>
+              <button className="clear-mini" style={{ marginTop: 0 }} onClick={() => setVizError(null)}>
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {importedVizProjects.length > 0 && (
+            <>
+              <div className="section-title" style={{ marginTop: 14 }}>
+                <div>
+                  <span className="overline">YOUR IMPORTED PROJECTS</span>
+                  <h3>Imported .VIZ Packages ({importedVizProjects.length})</h3>
+                </div>
+              </div>
+              <div className="viz-pack-grid" style={{ marginBottom: 24 }}>
+                {importedVizProjects.map((pkg) => {
+                  const isActive = activeViz?.id === pkg.id;
+                  return (
+                    <button
+                      key={pkg.id}
+                      type="button"
+                      className={`viz-pack-card${isActive ? ' active' : ''}`}
+                      onClick={() => activateVizPackage(pkg, pkg.id, true)}
+                    >
+                      <div
+                        className="viz-pack-swatch"
+                        style={{ background: 'linear-gradient(135deg, #a78bfa, #38bdf8)' }}
+                      >
+                        ✦
+                      </div>
+                      <div style={{ minWidth: 0 }}>
+                        <b>{pkg.name}</b>
+                        <small>
+                          {pkg.compositionsCount} comps · {Object.keys(pkg.assets).length} assets
+                        </small>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
+
+          {/* Animated Default Visualizer Templates */}
+          <div className="section-title" style={{ marginTop: 12 }}>
+            <div>
+              <span className="overline">LIVE ANIMATED PREVIEWS</span>
+              <h3>Default Visualizer Templates ({VISUALIZER_TEMPLATES.length})</h3>
+            </div>
+          </div>
+
+          <div className="category-tabs">
+            {TEMPLATE_CATEGORIES.map((cat) => (
+              <button
+                key={cat}
+                className={`cat-pill${defaultGalleryCategory === cat ? ' active' : ''}`}
+                onClick={() => setDefaultGalleryCategory(cat)}
+              >
+                {cat}
+              </button>
+            ))}
+          </div>
+
+          <div className="anim-template-grid">
+            {defaultGalleryTemplates.map(({ tpl, idx }) => {
+              const isActive = !activeViz && styleIndex === idx;
+              return (
+                <div className={`anim-card${isActive ? ' active' : ''}`} key={tpl.id}>
+                  <div className="anim-card-canvas">
+                    <canvas
+                      ref={(el) => {
+                        previewCanvasRefs.current[tpl.id] = el;
+                      }}
+                      width={280}
+                      height={158}
+                    />
+                    <span className="anim-card-pill">{tpl.badge}</span>
+                  </div>
+                  <div className="anim-card-meta">
+                    <div style={{ minWidth: 0 }}>
+                      <b>{tpl.name}</b>
+                      <small>{tpl.category} · Animated Backdrop</small>
+                    </div>
+                    <button
+                      type="button"
+                      className="anim-apply-btn"
+                      onClick={() => applyBuiltinTemplate(idx, true)}
+                    >
+                      {isActive ? 'Active ✓' : 'Apply →'}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* 30 Bundled AVEE .VIZ Pack Presets */}
+          <div className="section-title" style={{ marginTop: 32 }}>
+            <div>
+              <span className="overline">BUNDLED .VIZ TEMPLATE PACK</span>
+              <h3>AVEE .VIZ Templates ({VIZ_PACK_PRESETS.length})</h3>
+            </div>
+          </div>
+
+          <div className="viz-pack-grid">
+            {VIZ_PACK_PRESETS.map((preset) => {
+              const isActive = activeVizPresetId === preset.id;
+              const isLoading = loadingVizId === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  className={`viz-pack-card${isActive ? ' active' : ''}`}
+                  onClick={() => void loadVizPackPreset(preset, true)}
+                >
+                  <div
+                    className="viz-pack-swatch"
+                    style={{
+                      background: `linear-gradient(135deg, ${preset.primaryColor}, ${preset.secondaryColor})`,
+                    }}
+                  >
+                    {isLoading ? '…' : '◈'}
+                  </div>
+                  <div style={{ minWidth: 0 }}>
+                    <b>{preset.name}</b>
+                    <small>{isLoading ? 'Loading .viz…' : 'AVEE .viz · Full layers'}</small>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Playlists */}
+        <section className={`page${view === 'playlists' ? '' : ' hidden'}`} id="playlistsView">
+          <div className="page-heading">
+            <div>
+              <div className="overline">CURATE YOUR SOUND</div>
+              <h1>Playlists</h1>
+              <p>Make collections for every mood.</p>
+            </div>
+            <button className="button primary" id="newPlaylist" onClick={createPlaylist}>
+              ＋ New playlist
+            </button>
+          </div>
+          <div id="playlistGrid" className="playlist-grid">
+            {playlists.length ? (
+              playlists.map((p, idx) => (
+                <div className="playlist-card" key={`${p.name}-${idx}`}>
+                  <div className="cover">♫</div>
+                  <b>{p.name}</b>
+                  <p>{p.tracks.length} tracks · Your collection</p>
+                  <button
+                    className="button secondary"
+                    onClick={() =>
+                      alert(
+                        p.name +
+                          '\n' +
+                          (p.tracks.map((i) => tracks[i]?.name).join('\n') || 'No tracks added yet')
+                      )
+                    }
+                  >
+                    View playlist
+                  </button>
+                </div>
+              ))
+            ) : (
+              <div className="empty-list">
+                <div className="empty-icon">▤</div>
+                <b>No playlists created</b>
+                <p>Create a playlist to organize your favorite tracks.</p>
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* Recently Played */}
+        <section className={`page${view === 'recent' ? '' : ' hidden'}`} id="recentView">
+          <div className="page-heading">
+            <div>
+              <div className="overline">YOUR LISTENING HISTORY</div>
+              <h1>Recently played</h1>
+            </div>
+          </div>
+          <div id="recentFull" className="track-list">
+            {recentFullIndices.length ? (
+              recentFullIndices.map((idx, pos) => renderTrackRow(tracks[idx], idx, `rec-${pos}`))
+            ) : (
+              <div className="empty-list">
+                <div className="empty-icon">◷</div>
+                <b>No listening history</b>
+                <p>Played tracks will appear here.</p>
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* Favorites */}
+        <section className={`page${view === 'favorites' ? '' : ' hidden'}`} id="favoritesView">
+          <div className="page-heading">
+            <div>
+              <div className="overline">SAVED FOR LATER</div>
+              <h1>Favorites</h1>
+            </div>
+          </div>
+          <div id="favoriteList" className="track-list">
+            {favoriteIndices.length ? (
+              favoriteIndices.map((idx, pos) => renderTrackRow(tracks[idx], idx, `fav-${pos}`))
+            ) : (
+              <div className="empty-list">
+                <div className="empty-icon">♡</div>
+                <b>No favorites yet</b>
+                <p>Tap the heart on a track to save it.</p>
+              </div>
+            )}
+          </div>
+        </section>
+      </main>
+
+      <footer className="mini-player">
+        <div className="mini-track">
+          <div className="mini-cover">♫</div>
+          <div>
+            <b id="miniTitle">{activeTrack ? activeTrack.name : 'No track selected'}</b>
+            <small id="miniArtist">{activeTrack ? 'Local audio' : 'Musico Studio'}</small>
+          </div>
           <button
-            className="btn btn-primary"
-            disabled={!track}
-            onClick={() => {
-              setExportProgress({ phase: 'idle', progress: 0, message: '' });
-              setExportOpen(true);
-            }}
+            id="favoriteBtn"
+            className="heart"
+            onClick={() => toggleFavorite(current)}
           >
-            <Download size={14} /> Export MP4
+            {current >= 0 && favorites.has(current) ? '♥' : '♡'}
           </button>
         </div>
-      </header>
+
+        <div className="mini-controls">
+          <div className="mini-buttons">
+            <button id="prevBtn" onClick={handlePrev}>
+              |◀
+            </button>
+            <button id="miniPlay" className="mini-play" onClick={togglePlay}>
+              {playing ? 'Ⅱ' : '▶'}
+            </button>
+            <button id="nextBtn" onClick={handleNext}>
+              ▶|
+            </button>
+          </div>
+          <div className="mini-progress">
+            <span id="miniProgress" style={{ width: `${seekValue / 10}%` }} />
+          </div>
+        </div>
+
+        <div className="mini-extra">
+          <span id="miniTime">
+            {fmt(currentTime)} / {fmt(totalTime)}
+          </span>
+          <button
+            id="openVisualizer"
+            className="button tiny"
+            onClick={() => setView('visualizer')}
+          >
+            Visualizer ↗
+          </button>
+        </div>
+      </footer>
 
       <input
         ref={audioInputRef}
+        id="audioInput"
         type="file"
+        accept="audio/*"
+        multiple
         hidden
-        accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.flac"
         onChange={(e) => {
           handleAudioFiles(e.target.files);
           e.target.value = '';
         }}
       />
       <input
-        ref={artworkInputRef}
+        ref={vizInputRef}
+        id="vizInput"
         type="file"
+        accept=".viz,.zip"
+        multiple
         hidden
-        accept="image/*"
         onChange={(e) => {
-          const f = e.target.files?.[0];
-          if (!f) return;
-          if (artworkUrl) URL.revokeObjectURL(artworkUrl);
-          setArtworkUrl(URL.createObjectURL(f));
+          void handleVizFiles(e.target.files);
+          e.target.value = '';
         }}
       />
-
-      {/* Main Studio Grid */}
-      <div className="studio-grid">
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 16, minWidth: 0 }}>
-          {/* Audio Drop & Preview Stage */}
-          <section className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <div
-              onDragOver={(e) => {
-                e.preventDefault();
-                setAudioDragging(true);
-              }}
-              onDragLeave={() => setAudioDragging(false)}
-              onDrop={(e) => {
-                e.preventDefault();
-                setAudioDragging(false);
-                handleAudioFiles(e.dataTransfer.files);
-              }}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 12,
-                padding: '10px 12px',
-                borderRadius: 12,
-                border: `1px dashed ${audioDragging ? '#00d5ff' : '#2a3c58'}`,
-                background: audioDragging ? 'rgba(0,213,255,0.08)' : '#0a101b',
-                flexWrap: 'wrap',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-                <div
-                  style={{
-                    width: 34,
-                    height: 34,
-                    borderRadius: 9,
-                    background: '#132033',
-                    display: 'grid',
-                    placeItems: 'center',
-                    color: '#00d5ff',
-                  }}
-                >
-                  <Music size={17} />
-                </div>
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontWeight: 600, fontSize: 12.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {track ? `${track.title} (${track.format})` : 'Drop audio file here (MP3, WAV, M4A, OGG, FLAC)'}
-                  </div>
-                  <div style={{ fontSize: 11, color: '#8b9bb4' }}>
-                    {track ? 'Local Web Audio graph + offline PCM beat analyzer ready' : 'Processed 100% locally in your browser'}
-                  </div>
-                </div>
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <select
-                  className="select-dark"
-                  style={{ width: 'auto', fontSize: 11, padding: '6px 8px' }}
-                  value={previewResolution}
-                  onChange={(e) => setPreviewResolution(e.target.value)}
-                  title="Preview canvas resolution"
-                >
-                  <option value="1280x720">Preview 720p (16:9)</option>
-                  <option value="1920x1080">Preview 1080p (16:9)</option>
-                  <option value="1080x1920">Preview Reel (9:16)</option>
-                  <option value="1080x1080">Preview Square (1:1)</option>
-                </select>
-                <button className="btn" onClick={() => artworkInputRef.current?.click()} title="Upload track cover art">
-                  <ImagePlus size={14} /> Cover
-                </button>
-              </div>
-            </div>
-
-            {/* Canvas Stage */}
-            <div
-              ref={previewBoxRef}
-              style={{
-                position: 'relative',
-                width: '100%',
-                maxHeight: '64vh',
-                aspectRatio,
-                margin: '0 auto',
-                background: '#02050b',
-                borderRadius: 12,
-                overflow: 'hidden',
-                border: '1px solid #223047',
-              }}
-            >
-              <canvas
-                ref={canvasRef}
-                width={1280}
-                height={720}
-                style={{ width: '100%', height: '100%', display: 'block', objectFit: 'contain' }}
-              />
-              <div
-                style={{
-                  position: 'absolute',
-                  top: 12,
-                  right: 12,
-                  padding: '4px 10px',
-                  borderRadius: 999,
-                  background: 'rgba(6, 12, 22, 0.72)',
-                  border: '1px solid rgba(255,255,255,0.14)',
-                  fontSize: 10,
-                  letterSpacing: '0.12em',
-                  color: '#bae6fd',
-                  pointerEvents: 'none',
-                }}
-              >
-                {isPlaying ? 'LIVE BEAT SYNC' : 'PREVIEW IDLE'} · {liveFrame.beat.bpm} BPM
-              </div>
-              {artworkUrl && (
-                <img
-                  src={artworkUrl}
-                  alt="Cover artwork"
-                  style={{
-                    position: 'absolute',
-                    left: 16,
-                    bottom: 16,
-                    width: 48,
-                    height: 48,
-                    borderRadius: 8,
-                    objectFit: 'cover',
-                    border: '1px solid rgba(255,255,255,0.25)',
-                    pointerEvents: 'none',
-                  }}
-                />
-              )}
-            </div>
-
-            {/* Transport Controls */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-              <button className="btn btn-primary" disabled={!track} onClick={handleTogglePlay} aria-label="Play or Pause">
-                {isPlaying ? <Pause size={15} /> : <Play size={15} />}
-              </button>
-              <button className="btn" disabled={!track} onClick={handleStop} title="Stop">
-                <Square size={14} />
-              </button>
-              <button className="btn" disabled={!track} onClick={handleRestart} title="Restart">
-                <RotateCcw size={14} />
-              </button>
-
-              <span style={{ fontSize: 11.5, color: '#94a3b8', fontVariantNumeric: 'tabular-nums' }}>
-                {formatTime(currentTime)}
-              </span>
-              <input
-                type="range"
-                min={0}
-                max={Math.max(1, duration)}
-                step={0.1}
-                value={currentTime}
-                disabled={!track}
-                style={{ flex: 1, minWidth: 120 }}
-                onChange={(e) => {
-                  const val = Number(e.target.value);
-                  setCurrentTime(val);
-                  audioEngineRef.current!.seek(val);
-                }}
-              />
-              <span style={{ fontSize: 11.5, color: '#94a3b8', fontVariantNumeric: 'tabular-nums' }}>
-                {formatTime(duration)}
-              </span>
-
-              <button
-                className="btn"
-                style={{ padding: 7 }}
-                onClick={() => {
-                  const nextMuted = !muted;
-                  setMuted(nextMuted);
-                  audioEngineRef.current!.setMuted(nextMuted);
-                }}
-                title={muted ? 'Unmute' : 'Mute'}
-              >
-                {muted ? <VolumeX size={14} /> : <Volume2 size={14} />}
-              </button>
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.01}
-                value={volume}
-                style={{ width: 82 }}
-                onChange={(e) => {
-                  const v = Number(e.target.value);
-                  setVolume(v);
-                  audioEngineRef.current!.setVolume(v);
-                }}
-              />
-            </div>
-          </section>
-
-          {/* Templates & Animation Upload */}
-          <TemplateBrowser
-            activePresetId={activePresetId}
-            uploadedAssets={uploadedAssets}
-            loadingPresetId={loadingPresetId}
-            onSelectPreset={handleSelectPreset}
-            onUploadAnimation={handleUploadAnimation}
-            onActivateAsset={handleActivateAsset}
-          />
-        </div>
-
-        {/* Right Sidebar */}
-        <aside style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-          <AudioMetersPanel
-            frame={liveFrame}
-            sensitivity={sensitivity}
-            onSensitivityChange={(v) => {
-              setSensitivity(v);
-              audioEngineRef.current!.analyzer.setSensitivity(v);
-            }}
-            eqBands={eqBands}
-            onEqChange={(idx, gain) => {
-              setEqBands((prev) => prev.map((b, i) => (i === idx ? { ...b, gain } : b)));
-              audioEngineRef.current!.setEqBand(idx, gain);
-            }}
-            onEqReset={() => {
-              setEqBands(DEFAULT_EQ_BANDS.map((b) => ({ ...b, gain: 0 })));
-              DEFAULT_EQ_BANDS.forEach((_, idx) => audioEngineRef.current!.setEqBand(idx, 0));
-            }}
-          />
-
-          {/* Scene & Overlay Controls */}
-          <section className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <strong style={{ fontSize: 12, letterSpacing: '0.1em', textTransform: 'uppercase' }}>
-              Scene & Track Metadata
-            </strong>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-              <label style={{ fontSize: 11, color: '#8b9bb4', gridColumn: '1 / -1' }}>
-                Song Title
-                <input className="input-dark" value={songTitle} onChange={(e) => setSongTitle(e.target.value)} />
-              </label>
-              <label style={{ fontSize: 11, color: '#8b9bb4' }}>
-                Artist
-                <input className="input-dark" value={artistName} onChange={(e) => setArtistName(e.target.value)} />
-              </label>
-              <label style={{ fontSize: 11, color: '#8b9bb4' }}>
-                Background
-                <input
-                  type="color"
-                  value={bgColor}
-                  onChange={(e) => setBgColor(e.target.value)}
-                  style={{ width: '100%', height: 32, background: '#0b111c', border: '1px solid #232f46', borderRadius: 8 }}
-                />
-              </label>
-              <label style={{ fontSize: 11, color: '#8b9bb4' }}>
-                Beat Intensity ({Math.round(globalIntensity * 100)}%)
-                <input
-                  type="range"
-                  min={0.3}
-                  max={2.0}
-                  step={0.05}
-                  value={globalIntensity}
-                  style={{ width: '100%' }}
-                  onChange={(e) => setGlobalIntensity(Number(e.target.value))}
-                />
-              </label>
-              <label style={{ fontSize: 11, color: '#8b9bb4' }}>
-                Glow ({globalGlow}%)
-                <input
-                  type="range"
-                  min={0}
-                  max={100}
-                  step={1}
-                  value={globalGlow}
-                  style={{ width: '100%' }}
-                  onChange={(e) => setGlobalGlow(Number(e.target.value))}
-                />
-              </label>
-            </div>
-          </section>
-
-          <LayerInspector
-            layers={layers}
-            selectedLayerId={selectedLayerId}
-            onSelectLayer={setSelectedLayerId}
-            onUpdateLayer={(id, updater) => setLayers((prev) => updateLayerTree(prev, id, updater))}
-            onMoveLayer={(id, dir) => setLayers((prev) => moveInLayerTree(prev, id, dir))}
-            onDeleteLayer={(id) => {
-              setLayers((prev) => deleteFromLayerTree(prev, id));
-              if (selectedLayerId === id) setSelectedLayerId(null);
-            }}
-            onAddLayer={handleAddLayer}
-          />
-        </aside>
-      </div>
-
-      <ExportModal
-        isOpen={exportOpen}
-        defaultTitle={songTitle}
-        durationSec={duration}
-        progress={exportProgress}
-        onClose={() => setExportOpen(false)}
-        onStartExport={handleStartExport}
-        onCancelExport={() => exportAbortRef.current?.abort()}
-      />
-
-      {toast && (
-        <div
-          style={{
-            position: 'fixed',
-            bottom: 20,
-            left: '50%',
-            transform: 'translateX(-50%)',
-            padding: '10px 16px',
-            borderRadius: 12,
-            background: toast.error ? '#451a1a' : '#132438',
-            border: `1px solid ${toast.error ? '#ef4444' : '#00d5ff'}`,
-            color: '#f8fafc',
-            fontSize: 12.5,
-            zIndex: 60,
-            boxShadow: '0 12px 35px rgba(0,0,0,0.45)',
-          }}
-        >
-          {toast.msg}
-        </div>
-      )}
     </div>
   );
-};
-
-export default App;
+}

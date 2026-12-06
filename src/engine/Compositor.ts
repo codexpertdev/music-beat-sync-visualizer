@@ -9,6 +9,7 @@ export interface RenderContextOptions {
   width: number;
   height: number;
   backgroundColor: string;
+  backgroundImage?: HTMLImageElement | null;
   globalIntensity: number;
   globalGlow: number;
   songTitle: string;
@@ -63,9 +64,11 @@ export class Compositor {
   private lastTimeSec = 0;
 
   public registerAssetUrl(assetId: string, url: string): void {
-    if (!this.imageCache.has(assetId)) {
+    const existing = this.imageCache.get(assetId);
+    if (!existing || existing.dataset.rawUrl !== url) {
       const img = new Image();
       img.crossOrigin = 'anonymous';
+      img.dataset.rawUrl = url;
       img.src = url;
       this.imageCache.set(assetId, img);
     }
@@ -76,6 +79,11 @@ export class Compositor {
   }
 
   public registerVizAssets(assets: Record<string, { url: string }>): void {
+    for (const key of Array.from(this.imageCache.keys())) {
+      if (!key.startsWith('__')) {
+        this.imageCache.delete(key);
+      }
+    }
     for (const [id, entry] of Object.entries(assets)) {
       this.registerAssetUrl(id, entry.url);
     }
@@ -151,6 +159,19 @@ export class Compositor {
     ctx.clearRect(0, 0, w, h);
     ctx.fillStyle = backgroundColor;
     ctx.fillRect(0, 0, w, h);
+
+    if (opts.backgroundImage && opts.backgroundImage.complete && opts.backgroundImage.naturalWidth > 0) {
+      const img = opts.backgroundImage;
+      const imgRatio = img.naturalWidth / Math.max(1, img.naturalHeight);
+      const canvasRatio = w / Math.max(1, h);
+      let dw = w;
+      let dh = h;
+      if (imgRatio > canvasRatio) dw = h * imgRatio;
+      else dh = w / imgRatio;
+      ctx.drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh);
+      ctx.fillStyle = 'rgba(7, 9, 18, 0.45)';
+      ctx.fillRect(0, 0, w, h);
+    }
 
     // Subtle beat-reactive ambient backdrop pulse
     const beatPulse = frame.beat.beatIntensity * 0.16 * globalIntensity;
@@ -622,6 +643,15 @@ export class Compositor {
       natW = im.naturalWidth;
       natH = im.naturalHeight;
     } else if (cfg.internalRes) {
+      // Avoid solid white/black full-frame fills hiding layers when Avee mask compositions are referenced
+      const isSolidFill = cfg.internalRes === 'internalres:white' || cfg.internalRes === 'internalres:black';
+      if (
+        isSolidFill &&
+        (cfg.maskCompositionIndex !== undefined ||
+          (layer.blendMode === 'Alpha' && scaleX >= 0.85 && scaleY >= 0.85))
+      ) {
+        return;
+      }
       const tex = getInternalTexture(cfg.internalRes);
       if (!tex) return;
       drawable = tex;
@@ -639,11 +669,41 @@ export class Compositor {
       else drawH = drawW / aspect;
     }
 
+    // Optional static mask support
+    let maskDrawable: CanvasImageSource | null = null;
+    if (cfg.maskAssetId) {
+      const mim = this.imageCache.get(cfg.maskAssetId);
+      if (mim && mim.complete && mim.naturalWidth) maskDrawable = mim;
+    } else if (cfg.maskInternalRes && cfg.maskInternalRes !== 'internalres:white') {
+      maskDrawable = getInternalTexture(cfg.maskInternalRes);
+    }
+
     if (cfg.circleMask) {
       ctx.beginPath();
       ctx.arc(0, 0, Math.min(drawW, drawH) / 2, 0, Math.PI * 2);
       ctx.clip();
     }
+
+    if (maskDrawable && this.workCanvas) {
+      const wctx = this.workCanvas.getContext('2d');
+      if (wctx) {
+        const mw = Math.max(1, Math.round(drawW));
+        const mh = Math.max(1, Math.round(drawH));
+        if (this.workCanvas.width < mw || this.workCanvas.height < mh) {
+          this.workCanvas.width = Math.max(w, mw);
+          this.workCanvas.height = Math.max(h, mh);
+        }
+        wctx.clearRect(0, 0, mw, mh);
+        wctx.globalCompositeOperation = 'source-over';
+        wctx.drawImage(drawable, 0, 0, mw, mh);
+        wctx.globalCompositeOperation = 'destination-in';
+        wctx.drawImage(maskDrawable, 0, 0, mw, mh);
+        wctx.globalCompositeOperation = 'source-over';
+        ctx.drawImage(this.workCanvas, 0, 0, mw, mh, -drawW / 2, -drawH / 2, drawW, drawH);
+        return;
+      }
+    }
+
     ctx.drawImage(drawable, -drawW / 2, -drawH / 2, drawW, drawH);
   }
 
